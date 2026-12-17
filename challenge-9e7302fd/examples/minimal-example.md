@@ -35,7 +35,7 @@ mkdir -p /app/output
 python3 "$SKILL_DIR/scripts/extract_sources.py" --input /input --out /app/output/extraction.json
 python3 "$SKILL_DIR/scripts/build_scaffold.py" --input /input --out /app/output/result.json --extraction /app/output/extraction.json
 # Read /app/output/extraction.json and the source files; apply passes A-E in SKILL.md.
-python3 "$SKILL_DIR/scripts/validate_result.py" /app/output/result.json --case /input/case.json --extraction /app/output/extraction.json
+python3 "$SKILL_DIR/scripts/validate_result.py" /app/output/result.json --case /input/case.json --extraction /app/output/extraction.json --strict-grounding
 ```
 
 ## Illustrative output (`/app/output/result.json`, excerpt)

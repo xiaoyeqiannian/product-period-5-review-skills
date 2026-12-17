@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
@@ -42,7 +43,8 @@ IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp"}
 OFFICE_EXT = {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp"}
 PDF_EXT = {".pdf"}
 MAX_TEXT_CHARS = 6_000_000
-MAX_OCR_PAGES = 20
+MAX_OCR_PAGES = 6
+OCR_DEADLINE_SECONDS = 120
 MAX_OCR_CHARS = 400_000
 MAX_XLSX_ROWS = 50_000
 
@@ -83,10 +85,11 @@ def _decode_text(data):
     """Decode bytes without silently mangling GB18030/Big5 CSVs."""
     if data.startswith(codecs.BOM_UTF8):
         return data.decode("utf-8-sig", "replace"), "utf-8-sig"
-    if data.startswith(codecs.BOM_UTF16_LE) or data.startswith(codecs.BOM_UTF16_BE):
-        return data.decode("utf-16", "replace"), "utf-16"
+    # UTF-32LE BOM starts with the UTF-16LE BOM bytes, so check UTF-32 first.
     if data.startswith(codecs.BOM_UTF32_LE) or data.startswith(codecs.BOM_UTF32_BE):
         return data.decode("utf-32", "replace"), "utf-32"
+    if data.startswith(codecs.BOM_UTF16_LE) or data.startswith(codecs.BOM_UTF16_BE):
+        return data.decode("utf-16", "replace"), "utf-16"
     for enc in ("utf-8", "gb18030", "big5", "cp1252", "latin-1"):
         try:
             return data.decode(enc), enc
@@ -132,7 +135,10 @@ def extract_plain(path, kind="text"):
     if encoding in ("utf-8-replace",):
         rec["warnings"].append("UTF-8 replacement characters present; file may be binary or use an unsupported encoding")
     if kind == "csv":
-        rec.update(_extract_csv_table(text, encoding))
+        csv_rec = _extract_csv_table(text, encoding)
+        csv_warnings = csv_rec.pop("warnings", [])
+        rec.update(csv_rec)
+        rec["warnings"].extend(csv_warnings)
     return rec
 
 
@@ -507,6 +513,50 @@ def _xlsx_cell_value(cell, shared, warnings, sheet_name):
     return value, formula
 
 
+def _xlsx_formula_attrs(cell):
+    for child in cell:
+        if _local(child.tag) == "f":
+            return (child.attrib.get("t"), child.attrib.get("si"), child.attrib.get("ref"))
+    return (None, None, None)
+
+
+def _col_index(letters):
+    n = 0
+    for ch in (letters or "").upper():
+        if "A" <= ch <= "Z":
+            n = n * 26 + (ord(ch) - 64)
+    return n
+
+
+def _xlsx_translate_formula(formula, from_ref, to_ref):
+    """Translate relative A1 refs from a shared-formula master to a child cell."""
+    m1 = re.match(r"([A-Za-z]+)(\d+)", from_ref or "")
+    m2 = re.match(r"([A-Za-z]+)(\d+)", to_ref or "")
+    if not formula or not m1 or not m2:
+        return formula
+    dc = _col_index(m2.group(1)) - _col_index(m1.group(1))
+    dr = int(m2.group(2)) - int(m1.group(2))
+    if dc == 0 and dr == 0:
+        return formula
+
+    def repl(m):
+        cabs, cols, rabs, rows = m.group(1), m.group(2), m.group(3), m.group(4)
+        c = _col_index(cols) + (0 if cabs else dc)
+        r = int(rows) + (0 if rabs else dr)
+        if c < 1 or r < 1:
+            return m.group(0)
+        return "%s%s%s%d" % (cabs, _col_letter(c), rabs, r)
+
+    parts = re.split(r'("(?:[^"]|"")*")', formula)
+    out = []
+    for part in parts:
+        if part.startswith('"') and part.endswith('"'):
+            out.append(part)
+        else:
+            out.append(re.sub(r"(?<![A-Za-z0-9_])(\$?)([A-Za-z]{1,3})(\$?)(\d+)\b", repl, part))
+    return "".join(out)
+
+
 def extract_xlsx(path):
     with zipfile.ZipFile(path) as z:
         names = z.namelist()
@@ -524,6 +574,8 @@ def extract_xlsx(path):
                 warnings.append("sheet %r (%s) could not be parsed: %s" % (sheet_name, part, exc))
                 continue
             rows = []
+            shared_masters = {}
+            shared_pending = []
             row_iter = list(root.iter())
             for elem in row_iter:
                 if _local(elem.tag) != "row":
@@ -549,26 +601,55 @@ def extract_xlsx(path):
                             for ch in m.group(1).upper():
                                 col_idx = col_idx * 26 + (ord(ch) - 64)
                     value, formula = _xlsx_cell_value(cell, shared, warnings, sheet_name)
-                    cells.append({"ref": ref, "value": value, "formula": formula, "type": cell.attrib.get("t")})
-                    if formula is not None:
-                        formulas.append({"sheet": sheet_name, "cell": ref, "formula": "=" + formula, "cached_value": value})
+                    ftype, fsi, fref = _xlsx_formula_attrs(cell)
+                    rec_cell = {"ref": ref, "value": value, "formula": formula, "type": cell.attrib.get("t")}
+                    if ftype == "shared":
+                        if formula:
+                            rec_cell["formula_shared_master"] = ref
+                            shared_masters[fsi] = (ref, formula)
+                        else:
+                            rec_cell["_shared_si"] = fsi
+                            shared_pending.append(rec_cell)
+                    cells.append(rec_cell)
                 rows.append({"row": r_num, "cells": cells})
                 if len(rows) >= MAX_XLSX_ROWS:
                     warnings.append("sheet %r: row cap %d reached; remaining rows omitted" % (sheet_name, MAX_XLSX_ROWS))
                     break
+            for rec_cell in shared_pending:
+                si = rec_cell.get("_shared_si")
+                if si in shared_masters:
+                    master_ref, master_formula = shared_masters[si]
+                    rec_cell["formula"] = _xlsx_translate_formula(master_formula, master_ref, rec_cell["ref"])
+                    rec_cell["formula_shared_from"] = master_ref
+                else:
+                    warnings.append("sheet %r cell %s: shared formula si=%r has no master formula; cached value shown" %
+                                    (sheet_name, rec_cell["ref"], si))
+            for row in rows:
+                r_num = row["row"]
+                cells = row["cells"]
                 if not any((c["value"] or "").strip() or c["formula"] for c in cells):
                     continue
                 parts = []
                 for c in cells:
                     if not (c["value"] or "").strip() and c["formula"] is None:
                         continue
+                    if c["formula"] is not None:
+                        formulas.append({"sheet": sheet_name, "cell": c["ref"],
+                                         "formula": "=" + c["formula"], "cached_value": c["value"]})
                     piece = "%s=%s" % (c["ref"], c["value"])
                     if c["formula"] is not None:
                         piece += " [formula: =%s]" % c["formula"]
+                    if c.get("formula_shared_master"):
+                        piece += " [shared master]"
+                    elif c.get("formula_shared_from"):
+                        piece += " [shared from %s]" % c["formula_shared_from"]
                     parts.append(piece)
                 if parts:
                     lines.append("SHEET %s R%d: %s" % (json.dumps(sheet_name, ensure_ascii=False), r_num, " | ".join(parts)))
                     locators.append("sheet %s row %d" % (json.dumps(sheet_name, ensure_ascii=False), r_num))
+            for row in rows:
+                for c in row["cells"]:
+                    c.pop("_shared_si", None)
             tables.append({"index": s_idx, "name": sheet_name, "part": part, "rows": rows})
         if formulas:
             warnings.append(
@@ -773,6 +854,37 @@ def _decode_pdf_literal(s):
     return "".join(out)
 
 
+def _decode_pdf_hex(hex_text):
+    h = re.sub(r"[^0-9A-Fa-f]", "", hex_text or "")
+    if not h:
+        return ""
+    if len(h) % 2:
+        h += "0"
+    try:
+        raw = bytes.fromhex(h)
+    except ValueError:
+        return ""
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", "replace")
+    if raw.startswith(b"\xff\xfe"):
+        return raw[2:].decode("utf-16-le", "replace")
+    if len(raw) >= 4 and len(raw) % 2 == 0:
+        zeros = sum(1 for b in raw[0::2] if b == 0)
+        if zeros >= max(2, len(raw) // 4):
+            return raw.decode("utf-16-be", "replace")
+    return raw.decode("latin-1", "replace")
+
+
+def _pdf_text_unreliable(lines):
+    joined = "".join(lines)
+    if len(joined) < 12:
+        return False
+    controls = sum(1 for ch in joined if ord(ch) < 32 and ch not in "\n\r\t")
+    replacement = joined.count("\ufffd")
+    total = max(1, len(joined))
+    return controls > max(2, int(0.02 * total)) or replacement > max(2, int(0.05 * total))
+
+
 def _pdf_stream_text(stream_bytes):
     try:
         text = stream_bytes.decode("latin-1")
@@ -781,25 +893,33 @@ def _pdf_stream_text(stream_bytes):
     out = []
     # Extract text-showing operators from BT..ET blocks when present.
     blocks = re.findall(r"BT(.*?)ET", text, re.S) or [text]
+    token_re = re.compile(
+        r"(?P<lit>\((?:\\.|[^\\()])*\))\s*Tj|"
+        r"(?P<hex><[0-9A-Fa-f\s]+>)\s*Tj|"
+        r"(?P<lit2>\((?:\\.|[^\\()])*\))\s*'|"
+        r"(?P<arr>\[(?:\\.|[^\\\[\]])*?\])\s*TJ|"
+        r"(?P<move>T\*|Td|TD)\b"
+    )
     for block in blocks:
         pieces = []
-        # Tokenize in order: strings and line break operators.
-        token_re = re.compile(
-            r"\((?:\\.|[^\\()])*\)\s*Tj|"
-            r"\((?:\\.|[^\\()])*\)\s*'|"
-            r"\[(?:\\.|[^\\\[\]])*?\]\s*TJ|"
-            r"(T\*|Td|TD)\b"
-        )
         for m in token_re.finditer(block):
-            piece = m.group(0)
-            if piece.startswith("("):
-                s = piece[piece.find("(") + 1:piece.rfind(")")]
-                pieces.append(_decode_pdf_literal(s))
-            elif piece.startswith("["):
-                inside = piece[piece.find("[") + 1:piece.rfind("]")]
+            if m.group("lit"):
+                s = m.group("lit")
+                pieces.append(_decode_pdf_literal(s[1:-1]))
+            elif m.group("hex"):
+                pieces.append(_decode_pdf_hex(m.group("hex")[1:-1]))
+            elif m.group("lit2"):
+                s = m.group("lit2")
+                pieces.append(_decode_pdf_literal(s[1:-1]))
+            elif m.group("arr"):
+                inside = m.group("arr")[1:-1]
                 vals = []
-                for sm in re.finditer(r"\((?:\\.|[^\\()])*\)", inside):
-                    vals.append(_decode_pdf_literal(sm.group(0)[1:-1]))
+                for sm in re.finditer(r"\((?:\\.|[^\\()])*\)|<[0-9A-Fa-f\s]+>", inside):
+                    tok = sm.group(0)
+                    if tok.startswith("("):
+                        vals.append(_decode_pdf_literal(tok[1:-1]))
+                    else:
+                        vals.append(_decode_pdf_hex(tok[1:-1]))
                 pieces.append("".join(vals))
             else:
                 pieces.append("\n")
@@ -937,7 +1057,19 @@ def _pdf_all_streams_text(data):
     return deduped
 
 
-def _pdf_ocr_pages(path):
+def _pdf_page_count(data):
+    m = re.search(rb"/Type\s*/Pages\b[^>]*?/Count\s+(\d+)", data, re.S)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            pass
+    # Fallback: number of page objects (may exclude inherited pages, so lower bound).
+    n = len(re.findall(rb"/Type\s*/Page\b", data))
+    return n if n else None
+
+
+def _pdf_ocr_pages(path, page_count=None):
     pdftoppm = shutil.which("pdftoppm")
     tesseract = shutil.which("tesseract")
     if not pdftoppm or not tesseract:
@@ -947,9 +1079,13 @@ def _pdf_ocr_pages(path):
     if rc == 0 and b"chi_sim" in out:
         langs = "eng+chi_sim"
     tmp = tempfile.mkdtemp(prefix="skill-ocr-")
+    deadline = time.monotonic() + OCR_DEADLINE_SECONDS
+    max_pages = min(MAX_OCR_PAGES, page_count) if page_count else MAX_OCR_PAGES
     try:
         prefix = os.path.join(tmp, "page")
-        rc, out, err = _run([pdftoppm, "-r", "200", "-png", "-f", "1", "-l", str(MAX_OCR_PAGES), path, prefix], timeout=180)
+        remaining = max(5, int(deadline - time.monotonic()))
+        rc, out, err = _run([pdftoppm, "-r", "200", "-png", "-f", "1", "-l", str(max_pages), path, prefix],
+                            timeout=min(180, remaining))
         if rc != 0:
             return [], False, "pdftoppm failed: %s" % err.decode("utf-8", "replace")[:200]
         files = []
@@ -959,13 +1095,24 @@ def _pdf_ocr_pages(path):
                 files.append((int(m.group(1)), os.path.join(tmp, fn)))
         files.sort()
         pages = []
+        stopped_early = False
         for num, fn in files:
-            rc, out, err = _run([tesseract, fn, "stdout", "-l", langs], timeout=90)
+            remaining = deadline - time.monotonic()
+            if remaining <= 2:
+                stopped_early = True
+                break
+            rc, out, err = _run([tesseract, fn, "stdout", "-l", langs],
+                                timeout=min(90, max(5, int(remaining))))
             if rc == 0:
                 text = out.decode("utf-8", "replace").strip()
                 if text:
                     pages.append((num, _lines_from_text(text)))
-        return pages, bool(pages), ("OCR via tesseract (%s); text may contain recognition errors" % langs) if pages else "OCR produced no text"
+        note = ("OCR via tesseract (%s); text may contain recognition errors" % langs) if pages else "OCR produced no text"
+        if stopped_early:
+            note += "; OCR stopped at the %ds safety deadline before all rendered pages were transcribed" % OCR_DEADLINE_SECONDS
+        if page_count and page_count > max_pages:
+            note += "; only the first %d of %d pages were eligible for OCR" % (max_pages, page_count)
+        return pages, bool(pages), note
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -985,16 +1132,23 @@ def extract_pdf(path):
             lines = []
             locators = []
             page_loc = []
+            empty_pages = []
             for page_num, chunk in enumerate(page_chunks, 1):
                 page_lines = _lines_from_text(chunk)
                 while page_lines and not page_lines[0].strip():
                     page_lines.pop(0)
                 while page_lines and not page_lines[-1].strip():
                     page_lines.pop()
+                if not page_lines:
+                    empty_pages.append(page_num)
                 for ln in page_lines:
                     lines.append(ln)
                     locators.append("page %d" % page_num)
                     page_loc.append(page_num)
+            if empty_pages:
+                warnings.append(
+                    "pdftotext returned no text for page(s) %s; these may be image-only/scanned pages and were not OCR'd in this pass" %
+                    ",".join(str(x) for x in empty_pages[:20]) + (" ..." if len(empty_pages) > 20 else ""))
             if lines:
                 return {
                     "method": "pdftotext-layout",
@@ -1002,6 +1156,7 @@ def extract_pdf(path):
                     "line_locators": locators,
                     "page_loc": page_loc,
                     "page_count": len(page_chunks),
+                    "pages_without_text": empty_pages,
                     "text_present": True,
                     "tables_present": None,
                     "figures_present": figures,
@@ -1067,20 +1222,30 @@ def extract_pdf(path):
     pages, err = _pdf_pages_stdlib(path, data)
     if pages:
         lines, locators, page_loc = [], [], []
+        empty_pages = []
         for page_num, page_lines in pages:
+            kept = 0
             for ln in page_lines:
                 if not ln.strip():
                     continue
                 lines.append(ln)
                 locators.append("page %d" % page_num)
                 page_loc.append(page_num)
+                kept += 1
+            if not kept:
+                empty_pages.append(page_num)
         warnings.append("stdlib PDF page mapping used; verify page numbers against the PDF viewer")
+        if empty_pages:
+            warnings.append("stdlib PDF extraction found no text for page(s) %s" % ",".join(str(x) for x in empty_pages[:20]))
+        if _pdf_text_unreliable(lines):
+            warnings.append("stdlib PDF text may be unreliable (CID/ToUnicode/hex decoding incomplete); verify against the original PDF or OCR")
         return {
             "method": "stdlib-pdf-pages",
             "lines": lines,
             "line_locators": locators,
             "page_loc": page_loc,
             "page_count": len(pages),
+            "pages_without_text": empty_pages,
             "text_present": True,
             "tables_present": None,
             "figures_present": figures,
@@ -1090,6 +1255,8 @@ def extract_pdf(path):
     all_lines = _pdf_all_streams_text(data)
     if all_lines:
         warnings.append("page mapping unavailable; extracted text from content streams with unknown page numbers; do not cite page numbers from this fallback")
+        if _pdf_text_unreliable(all_lines):
+            warnings.append("stdlib PDF text may be unreliable (CID/ToUnicode/hex decoding incomplete); verify against the original PDF or OCR")
         return {
             "method": "stdlib-pdf-textruns-page-unknown",
             "lines": all_lines,
@@ -1101,7 +1268,8 @@ def extract_pdf(path):
             "warnings": warnings,
         }
     # No selectable text: try OCR if tools exist.
-    ocr_pages, ocr_used, ocr_note = _pdf_ocr_pages(path)
+    page_count = _pdf_page_count(data)
+    ocr_pages, ocr_used, ocr_note = _pdf_ocr_pages(path, page_count=page_count)
     if ocr_pages:
         lines, locators, page_loc = [], [], []
         for page_num, page_lines in ocr_pages:
@@ -1117,7 +1285,7 @@ def extract_pdf(path):
             "lines": lines,
             "line_locators": locators,
             "page_loc": page_loc,
-            "page_count": max(i for i, _ in ocr_pages),
+            "page_count": page_count or max(i for i, _ in ocr_pages),
             "text_present": True,
             "tables_present": None,
             "figures_present": figures,
@@ -1136,6 +1304,7 @@ def extract_pdf(path):
         "tables_present": None,
         "figures_present": figures,
         "ocr_used": False,
+        "page_count": page_count,
         "warnings": warnings,
         "error": "no selectable text layer" if err else None,
     }

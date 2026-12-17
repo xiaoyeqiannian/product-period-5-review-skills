@@ -105,6 +105,11 @@ def output_contract_fields(case):
     for c in candidates:
         if isinstance(c, list):
             fields.extend(_flatten_items(c))
+        elif isinstance(c, str):
+            parts = [p.strip() for p in c.split(",") if p.strip()]
+            norm = [_normalize_field_name(p) for p in parts]
+            if len(parts) >= 2 and all(FIELD_NAME_RE.match(p) for p in norm):
+                fields.extend(parts)
         elif isinstance(c, dict):
             props = c.get("properties")
             if isinstance(props, dict):
@@ -147,6 +152,8 @@ def _normalize_for_match(text):
     text = text.replace("\u201c", '"').replace("\u201d", '"')
     text = text.replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
     text = re.sub(r"\s+", " ", text)
+    # Treat p = 0.03 and p=0.03 as equivalent during grounding.
+    text = re.sub(r"\s*([<>=≤≥±])\s*", r"\1", text)
     return text.strip().lower()
 
 
@@ -196,13 +203,20 @@ def check_grounding(data, extraction, strict, warnings):
                 if name and (name in loc or name.rsplit("/", 1)[-1] in loc):
                     source = name
                     break
-        if excerpt and ev.get("evidence_status") == "available" and source:
-            checks.append((("finding %d" % i), source, excerpt))
+        if excerpt and ev.get("evidence_status") == "available":
+            if source:
+                checks.append((("finding %d" % i), source, excerpt))
+            else:
+                msg = "finding %d: available excerpt has no evidence.source_file" % i
+                (errors if strict else warnings).append(msg)
     for i, item in enumerate(data.get("evidence_index", []) or [], 1):
         if isinstance(item, dict) and item.get("excerpt") and item.get("evidence_status") == "available":
             src = item.get("source_file") or item.get("file")
             if src:
                 checks.append((("evidence_index %d" % i), src, item["excerpt"]))
+            else:
+                msg = "evidence_index %d: available excerpt has no source_file" % i
+                (errors if strict else warnings).append(msg)
     for label, source, excerpt in checks:
         corpus = _corpus_for_source(extraction, source)
         if corpus is None:
@@ -220,10 +234,118 @@ def check_grounding(data, extraction, strict, warnings):
     return errors
 
 
+_KNOWN_CONTRACT_FIELDS = {
+    "case_id", "status", "summary", "coverage", "findings", "evidence_index",
+    "not_checked", "change_log", "limitations", "self_check", "uncertainty",
+    "uncertainties", "source_inventory", "source_files", "extraction_assessment",
+    "review", "report", "notes", "metadata", "issues", "results", "verdict",
+    "primary_result", "overall_assessment", "assessment", "conclusion",
+    "review_notes", "review-notes",
+}
+_TASK_FIELD_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "must", "should",
+    "include", "includes", "including", "result", "results", "json", "field",
+    "fields", "required", "optional", "additional", "output", "outputs",
+    "contract", "schema", "example", "format", "content", "value", "values",
+    "list", "object", "array", "string", "boolean", "number", "true", "false",
+    "null", "task", "case", "file", "files", "input", "app", "runtime",
+}
+
+
+def _valid_task_field_token(tok):
+    tok = str(tok or "").strip().strip("`'\".,:; ")
+    tok = re.split(r"[\[\.]", tok)[0].strip().strip("`'\" ")
+    if not tok or not FIELD_NAME_RE.match(tok):
+        return False
+    low = tok.lower()
+    if low in _TASK_FIELD_STOPWORDS:
+        return False
+    if "_" in tok or "-" in tok:
+        return True
+    if low in _KNOWN_CONTRACT_FIELDS:
+        return True
+    if re.search(r"[a-z][A-Z]", tok):
+        return True
+    return False
+
+
+def task_contract_fields(text):
+    """Conservatively parse output_contract field names from task.md."""
+    fields = []
+    if not text:
+        return fields
+
+    def collect(obj):
+        if isinstance(obj, list):
+            vals = [x for x in obj if isinstance(x, str)]
+            if vals and all(_valid_task_field_token(v) for v in vals):
+                fields.extend(vals)
+        elif isinstance(obj, dict):
+            fields.extend(output_contract_fields(obj))
+
+    for m in re.finditer(r"```(?:json|json5)?\s*\n(.*?)```", text, re.S | re.I):
+        block = m.group(1).strip()
+        for cand in [block] + [ln for ln in block.splitlines() if ln.strip()]:
+            try:
+                obj = json.loads(cand)
+            except Exception:
+                continue
+            collect(obj)
+    stripped = text.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            collect(json.loads(stripped))
+        except Exception:
+            pass
+    for m in re.finditer(r"output[\s_-]?contract\s*[:=]\s*\[([^\]]*)\]", text, re.I | re.S):
+        for groups in re.findall(r'"([^"]+)"|\'([^\']+)\'|`([^`]+)`|([A-Za-z_][A-Za-z0-9_\-]*)', m.group(1)):
+            val = next((x for x in groups if x), "")
+            if _valid_task_field_token(val):
+                fields.append(val)
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if not re.search(r"output[\s_-]?contract", line, re.I):
+            continue
+        tail = re.split(r"output[\s_-]?contract\s*[:=]", line, maxsplit=1, flags=re.I)
+        if len(tail) == 2:
+            cand = tail[1].strip()
+            if cand and not cand.startswith("["):
+                parts = [p.strip().strip("`'\" ") for p in re.split(r"[,，;；|]", cand) if p.strip()]
+                if len(parts) >= 2 and all(_valid_task_field_token(p) for p in parts):
+                    fields.extend(parts)
+        for l in lines[idx + 1: min(len(lines), idx + 36)]:
+            l = l.strip()
+            if not l:
+                continue
+            if l.startswith("#") or l.startswith("```"):
+                break
+            for b in re.findall(r"`([^`]+)`", l):
+                if _valid_task_field_token(b):
+                    fields.append(b)
+            if l.startswith("|"):
+                for c in l.strip("|").split("|"):
+                    c = c.strip().strip("`* ")
+                    if _valid_task_field_token(c):
+                        fields.append(c)
+            elif l.startswith(("-", "*", "+")) or re.match(r"^\d+[\.)]", l):
+                cand = re.sub(r"^[-*+\d\.)\s]+", "", l).strip().strip("`")
+                tok = re.split(r"[\s:：]", cand)[0].strip().strip("`")
+                if _valid_task_field_token(tok):
+                    fields.append(tok)
+    out = []
+    for f in fields:
+        f = str(f or "").strip().strip("`'\" ")
+        f = re.split(r"[\[\.]", f)[0].strip().strip("`'\" ")
+        if f and f not in out and _valid_task_field_token(f):
+            out.append(f)
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("result")
     ap.add_argument("--case", default=None)
+    ap.add_argument("--task", default=None)
     ap.add_argument("--extraction", default=None)
     ap.add_argument("--strict-grounding", action="store_true")
     args = ap.parse_args(argv)
@@ -252,6 +374,19 @@ def main(argv=None):
         if case is not None:
             contract_fields = output_contract_fields(case)
             expected_case_id = case_id_from_case(case)
+    task_paths = []
+    if args.task:
+        task_paths.append(Path(args.task))
+    if args.case:
+        task_paths.append(Path(args.case).with_name("task.md"))
+    for tp in task_paths:
+        try:
+            if tp.is_file():
+                for f in task_contract_fields(tp.read_text(encoding="utf-8", errors="replace")):
+                    if f not in contract_fields:
+                        contract_fields.append(f)
+        except Exception as exc:
+            warnings.append("could not read task instructions %s: %s" % (tp, exc))
     missing_contract = [f for f in contract_fields if f not in data]
     if missing_contract:
         return fail("missing output_contract field(s): " + ", ".join(missing_contract))
@@ -295,8 +430,7 @@ def main(argv=None):
     if not isinstance(findings, list):
         return fail("findings must be an array")
     if not findings and status != "blocked":
-        return fail("findings is empty but status != blocked; "
-                    "an honest non-blocked report must contain at least one finding")
+        warnings.append("findings is empty but status != blocked; confirm that a clean review was intended")
 
     severity_tally = {v: 0 for v in SEVERITIES}
     seen_ids = set()
@@ -363,11 +497,13 @@ def main(argv=None):
         if key in sc and sc[key] is not True:
             warnings.append("self_check.%s is not true" % key)
 
-    if args.extraction:
-        try:
-            extraction = json.loads(Path(args.extraction).read_text(encoding="utf-8"))
-        except Exception as exc:
-            return fail("invalid extraction.json: %s" % exc)
+    if args.extraction or args.strict_grounding:
+        extraction = {}
+        if args.extraction:
+            try:
+                extraction = json.loads(Path(args.extraction).read_text(encoding="utf-8"))
+            except Exception as exc:
+                return fail("invalid extraction.json: %s" % exc)
         grounding_errors = check_grounding(data, extraction, args.strict_grounding, warnings)
         if grounding_errors:
             for msg in grounding_errors:

@@ -67,6 +67,11 @@ def _contract_fields(case):
                         if isinstance(item.get(k), str):
                             fields.append(item[k])
                             break
+        elif isinstance(c, str):
+            parts = [p.strip() for p in c.split(",") if p.strip()]
+            norm = [re.split(r"[\[\.]", p)[0].strip().strip("`'\" ") for p in parts]
+            if len(parts) >= 2 and all(n and re.match(r"^[A-Za-z_][A-Za-z0-9_\-]*$", n) for n in norm):
+                fields.extend(parts)
         elif isinstance(c, dict):
             props = c.get("properties")
             if isinstance(props, dict):
@@ -96,6 +101,134 @@ def _contract_fields(case):
         if f and f.replace("-", "_").isidentifier() and f not in out:
             out.append(f)
     return out
+
+
+_KNOWN_CONTRACT_FIELDS = {
+    "case_id", "status", "summary", "coverage", "findings", "evidence_index",
+    "not_checked", "change_log", "limitations", "self_check", "uncertainty",
+    "uncertainties", "source_inventory", "source_files", "extraction_assessment",
+    "review", "report", "notes", "metadata", "issues", "results", "verdict",
+    "primary_result", "overall_assessment", "assessment", "conclusion",
+    "review_notes", "review-notes",
+}
+_TASK_FIELD_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "must", "should",
+    "include", "includes", "including", "result", "results", "json", "field",
+    "fields", "required", "optional", "additional", "output", "outputs",
+    "contract", "schema", "example", "format", "content", "value", "values",
+    "list", "object", "array", "string", "boolean", "number", "true", "false",
+    "null", "task", "case", "file", "files", "input", "app", "runtime",
+}
+
+
+def _valid_task_field_token(tok):
+    tok = str(tok or "").strip().strip("`'\".,:; ")
+    tok = re.split(r"[\[\.]", tok)[0].strip().strip("`'\" ")
+    if not tok or not re.match(r"^[A-Za-z_][A-Za-z0-9_\-]*$", tok):
+        return False
+    low = tok.lower()
+    if low in _TASK_FIELD_STOPWORDS:
+        return False
+    if "_" in tok or "-" in tok:
+        return True
+    if low in _KNOWN_CONTRACT_FIELDS:
+        return True
+    if re.search(r"[a-z][A-Z]", tok):
+        return True
+    return False
+
+
+def _fields_from_task_text(text):
+    """Conservatively parse output_contract field names mentioned in task.md."""
+    fields = []
+    if not text:
+        return fields
+
+    def collect(obj):
+        if isinstance(obj, list):
+            vals = [x for x in obj if isinstance(x, str)]
+            if vals and all(_valid_task_field_token(v) for v in vals):
+                fields.extend(vals)
+        elif isinstance(obj, dict):
+            fields.extend(_contract_fields(obj))
+
+    for m in re.finditer(r"```(?:json|json5)?\s*\n(.*?)```", text, re.S | re.I):
+        block = m.group(1).strip()
+        for cand in [block] + [ln for ln in block.splitlines() if ln.strip()]:
+            try:
+                obj = json.loads(cand)
+            except Exception:
+                continue
+            collect(obj)
+    stripped = text.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            collect(json.loads(stripped))
+        except Exception:
+            pass
+    for m in re.finditer(r"output[\s_-]?contract\s*[:=]\s*\[([^\]]*)\]", text, re.I | re.S):
+        for groups in re.findall(r'"([^"]+)"|\'([^\']+)\'|`([^`]+)`|([A-Za-z_][A-Za-z0-9_\-]*)', m.group(1)):
+            val = next((x for x in groups if x), "")
+            if _valid_task_field_token(val):
+                fields.append(val)
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if not re.search(r"output[\s_-]?contract", line, re.I):
+            continue
+        tail = re.split(r"output[\s_-]?contract\s*[:=]", line, maxsplit=1, flags=re.I)
+        if len(tail) == 2:
+            cand = tail[1].strip()
+            if cand and not cand.startswith("["):
+                parts = [p.strip().strip("`'\" ") for p in re.split(r"[,，;；|]", cand) if p.strip()]
+                if len(parts) >= 2 and all(_valid_task_field_token(p) for p in parts):
+                    fields.extend(parts)
+        for l in lines[idx + 1: min(len(lines), idx + 36)]:
+            l = l.strip()
+            if not l:
+                continue
+            if l.startswith("#") or l.startswith("```"):
+                break
+            for b in re.findall(r"`([^`]+)`", l):
+                if _valid_task_field_token(b):
+                    fields.append(b)
+            if l.startswith("|"):
+                for c in l.strip("|").split("|"):
+                    c = c.strip().strip("`* ")
+                    if _valid_task_field_token(c):
+                        fields.append(c)
+            elif l.startswith(("-", "*", "+")) or re.match(r"^\d+[\.)]", l):
+                cand = re.sub(r"^[-*+\d\.)\s]+", "", l).strip().strip("`")
+                tok = re.split(r"[\s:：]", cand)[0].strip().strip("`")
+                if _valid_task_field_token(tok):
+                    fields.append(tok)
+    out = []
+    for f in fields:
+        f = str(f or "").strip().strip("`'\" ")
+        f = re.split(r"[\[\.]", f)[0].strip().strip("`'\" ")
+        if f and f not in out and _valid_task_field_token(f):
+            out.append(f)
+    return out
+
+
+def _find_task(input_dir):
+    for rel in ("task.md", "TASK.md", "input/task.md"):
+        p = os.path.join(input_dir, rel)
+        if os.path.isfile(p):
+            return p
+    for root, _, files in os.walk(input_dir):
+        for fn in sorted(files):
+            if fn.lower() == "task.md":
+                return os.path.join(root, fn)
+    return None
+
+
+def _default_for_unknown(name):
+    n = str(name or "").lower()
+    if n in {"review", "report", "metadata", "assessment", "result", "primary_result", "summary"}:
+        return {}
+    if n.endswith(("s", "_list", "_notes", "notes", "inventory", "uncertainty", "uncertainties")) or n in {"issues", "items"}:
+        return []
+    return ""
 
 
 def _defaults_for_field(name, case_id, extracted_files, now):
@@ -134,12 +267,14 @@ def _defaults_for_field(name, case_id, extracted_files, now):
         "source_inventory": [{"file": f, "status": "pending"} for f in extracted_files],
         "source_files": extracted_files,
         "extraction_assessment": {"files": [{"file": f, "status": "pending"} for f in extracted_files]},
-        "review": None,
-        "report": None,
+        "review": {},
+        "report": {},
         "notes": [],
         "metadata": {"case_id": case_id, "created_at": now, "scaffold": True},
     }
-    return mapping.get(name, None)
+    if name in mapping:
+        return mapping[name]
+    return _default_for_unknown(name)
 
 
 def main(argv=None):
@@ -165,6 +300,15 @@ def main(argv=None):
         except Exception:
             pass
     contract = _contract_fields(case)
+    task_path = _find_task(args.input)
+    if task_path:
+        try:
+            task_text = Path(task_path).read_text(encoding="utf-8", errors="replace")
+            for f in _fields_from_task_text(task_text):
+                if f not in contract:
+                    contract.append(f)
+        except Exception:
+            pass
     result = {}
     # Always include the Skill's required schema fields first.
     for name in ("case_id", "status", "summary", "coverage", "findings",

@@ -35,21 +35,26 @@ found in that base.
 
 Key improvements over the base:
 
-- **Output contract fidelity:** the scaffold and validator preserve arbitrary
-  runtime `output_contract` fields (including nested-ish entries such as
-  `findings[].location`), and the validator rejects a missing required field or
-  mismatched `case_id` when `--case /input/case.json` is supplied.
+- **Output contract fidelity:** the scaffold and validator parse both
+  `/input/case.json` and `/input/task.md` and union their `output_contract`
+  fields (including nested-ish entries such as `findings[].location`), preserve
+  arbitrary runtime fields, and reject a missing required field or mismatched
+  `case_id` when `--case /input/case.json` is supplied.
 - **DOCX:** current text only (insertions included, deleted tracked-change text
   excluded) with warnings, plus footnotes/endnotes/comments with locators. This
   prevents deleted p-values from leaking as XML and exposes footnote test
   specifications (e.g., one-sided vs two-sided).
 - **XLSX:** workbook sheet names/order, shared strings, inline strings, booleans,
-  cell coordinates, formulas and cached values. Formula/cache conflicts are
-  visible instead of hidden.
-- **PDF:** true `pdftotext -layout` pages and a stdlib page-mapping fallback that
-  does not fabricate page 1; OCR attempts are recorded honestly.
+  cell coordinates, formulas and cached values, with shared-formula children
+  translated from their master cell. Formula/cache conflicts are visible
+  instead of hidden.
+- **PDF:** true `pdftotext -layout` pages, warnings for image-only pages, a
+  stdlib page-mapping fallback that does not fabricate page 1, hex-string
+  decoding, and an unreliable-text warning; OCR is bounded to 6 pages / 120s
+  with skipped-page warnings and recorded honestly.
 - **CSV/text:** BOM/UTF-8/UTF-16/GB18030/Big5/cp1252/latin-1 decoding, long-text
-  tail preservation with visible truncation instead of silent loss.
+  tail preservation with visible truncation (including CSV warnings) instead of
+  silent loss.
 - **Review content:** explicit non-overflagging rules, within-arm vs between-arm,
   equivalence vs non-significance, multiplicity precision, paired vs independent,
   sensitivity bounds under partial verification, ITT/attrition, subgroup
@@ -57,7 +62,10 @@ Key improvements over the base:
 
 GITHUB_URL.txt points to the public package snapshot:
 `https://github.com/xiaoyeqiannian/product-period-5-review-skills/tree/main/challenge-9e7302fd`
-(line 1) and `SKILL.md` (line 2).
+(line 1) and `SKILL.md` (line 2). Anonymous HTTP 200 was verified for the tree
+page and raw `SKILL.md`/`SUBMISSION.md`. The package has 15 UTF-8 text files
+(about 158 KB total; largest file about 56 KB), no binaries, no symlinks,
+and no hidden files.
 
 ## 好效果
 
@@ -68,8 +76,10 @@ hidden-case answer or synthetic score is claimed as official. Local tests below
 are synthetic regression evidence only.
 
 Local A/B evidence (baseline `bases/98965/candidate` vs this candidate),
-recorded in `research/20261217T144059Z/regression-report.json` with script
-`regression.py` and UTC timestamp:
+recorded in the Work-local evidence directory
+`research/20261217T144059Z/regression-report.json` with script `regression.py`
+and UTC timestamp (this evidence directory is outside the submitted Skill
+package; the summary is reproduced here):
 
 - Extraction A/B: **10/10 passed**. Highlights:
   - tracked-change DOCX: candidate returns `TABLE 1 R1: p=0.08` and excludes the
@@ -95,6 +105,10 @@ recorded in `research/20261217T144059Z/regression-report.json` with script
   duplicate `finding_id`, missing `output_contract` field, and bad grounding
   under `--strict-grounding`; scaffold preserves `uncertainty`,
   `source_inventory`, and `review-notes`.
+- Additional review-fix checks: **9/9 passed** (task.md/case.json contract
+  union in scaffold and validator, type-appropriate defaults, shared XLSX
+  formula translation, CSV warning retention, PDF hex/gibberish handling, OCR
+  budget bounds, and strict source-file requirement).
 - End-to-end local run on the synthetic R formula/cache fixture: extractor →
   scaffold → evidence-grounded result → strict validator exited **0**. The
   result records both the cached `0.08` and `=MIN(1,B2*C2)=0.04`, and notes the

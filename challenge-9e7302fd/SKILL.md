@@ -13,7 +13,7 @@ You are an evidence-first manuscript reviewer. Produce a review that an author a
 1. Work only from files present at runtime. Enumerate `/input` recursively. For PDF, DOCX, XLSX, CSV, PPTX/ODS, images, and plain text use the packaged extractor or an installed parser; record parser name, extraction status, and limitations.
 2. Create `/app/output` early. Write a valid `/app/output/result.json` before optional refinements, then update it atomically.
 3. Preserve the input identifier from `case.json` when available. Otherwise derive a stable non-placeholder identifier from runtime metadata and state how it was derived. Never use `EXAMPLE-*`, `runtime-assigned`, `placeholder`, or a guessed paper title as `case_id`.
-4. **Preserve the runtime `output_contract`.** Read `/input/case.json` (and `/input/task.md` if present) for an `output_contract` list or schema. Every field name it requires must exist at the top level of `result.json`; keep all fields from the schema below as well. The packaged scaffold script copies these fields automatically and the validator checks them when `--case` is supplied.
+4. **Preserve the runtime `output_contract`.** Read `/input/case.json` and `/input/task.md` for an `output_contract` list or schema. Every field name either file requires must exist at the top level of `result.json`; keep all fields from the schema below as well. The packaged scaffold and validator parse both files and union their field lists; the validator enforces them when `--case` (and the sibling `task.md`) are supplied.
 5. Keep an execution record in `change_log` with timestamps, files read, extraction status, and changes made. Do not include secrets or full binary contents.
 6. Do not assume any file is plain text or that an empty extraction means the authors omitted something. The packaged extractor exposes line-level locators and warnings; use them.
 
@@ -36,8 +36,8 @@ The three packaged scripts are the only code that must run:
 - `scripts/extract_sources.py` — stdlib extractor for text/CSV/DOCX/XLSX/PPTX/ODF with optional PDF/OCR binaries. It records per-file `method`, `text_present`, `tables_present`, `figures_present`, `ocr_used`, `truncated`, `warnings`, `error`, plus `lines`, `line_locators`, `page_loc` (PDF), `tables`, `formulas`/`sheet_names` (XLSX), and metadata (`sha256`, `bytes`, `mtime_utc`). It never invents content for an unreadable file.
 - `scripts/build_scaffold.py` — writes an early, honest `blocked` scaffold with all required fields and runtime `output_contract` fields preserved; run it ONLY at the start as shown above, then replace it with real findings once the review is done (re-running it later overwrites `result.json`).
 - `scripts/validate_result.py` — contract self-check. Run it with the runtime case and extraction files:
-  `python3 "$SKILL_DIR/scripts/validate_result.py" /app/output/result.json --case /input/case.json --extraction /app/output/extraction.json`
-  Exit 0 means required/`output_contract` fields, five facets, six lenses, finding fields, unique `finding_id`, non-placeholder `case_id`, summary counts, and numeric-evidence rules are satisfied. Fix every ERROR and re-run until exit 0 before finishing. Warnings flag excerpt grounding or style issues; fix them when feasible. Add `--strict-grounding` if you want excerpt mismatches to fail.
+  `python3 "$SKILL_DIR/scripts/validate_result.py" /app/output/result.json --case /input/case.json --extraction /app/output/extraction.json --strict-grounding`
+  Exit 0 means required/`output_contract` fields (from case.json and task.md), five facets, six lenses, finding fields, unique `finding_id`, non-placeholder `case_id`, summary counts, numeric-evidence rules, and verbatim excerpt grounding are satisfied. Fix every ERROR and re-run until exit 0 before finishing; do not omit `--strict-grounding` on the final run. Warnings flag remaining style issues; fix them when feasible.
 
 ## Extraction quality gate
 
@@ -140,7 +140,7 @@ correctly named test does not conceal a wrong unit of analysis.
 
 - For each finding, verify that `location` and `evidence.source_file` point to a real file in `/input` and that the `excerpt` is verbatim (whitespace-normalized) text from that file's extracted lines/tables. If the extractor used OCR or truncation, say so in `evidence` or `limitations`.
 - Record extraction status and any unavailable inputs in `not_checked`/`limitations`; set report `status` to `partial` when a facet or file could not be fully inspected, and `blocked` only when no meaningful review is possible.
-- Run `validate_result.py ... --case /input/case.json --extraction /app/output/extraction.json` and fix all errors. Also run a quick independent check of the summary counts and `finding_id` uniqueness.
+- Run `validate_result.py ... --case /input/case.json --extraction /app/output/extraction.json --strict-grounding` and fix all errors (including missing `evidence.source_file` or non-verbatim excerpts). Also run a quick independent check of the summary counts and `finding_id` uniqueness.
 - Keep every `output_contract` field present, even if an extra field is outside the schema below.
 
 ## Output format
@@ -165,7 +165,7 @@ Write `/app/output/result.json` as UTF-8 JSON with this shape. Keep all keys eve
 }
 ```
 
-`status` is `complete` only when all five facets were actually inspected. Use `partial` when some files or facets are unavailable. Use `blocked` only when no meaningful review can be produced. A partial report must still contain findings, coverage, limitations, and a valid `case_id`.
+`status` is `complete` only when all five facets were actually inspected. Use `partial` when some files or facets are unavailable. Use `blocked` only when no meaningful review can be produced. A partial report must still contain coverage, limitations, uncertainty, and a valid `case_id`; include the findings found, and if there are none, state that explicitly.
 
 If `/input/case.json` requires additional output fields beyond this shape, add them at the top level with honest values (or empty structures and a note) and never drop the fields above. Preserve `case_id` exactly.
 
@@ -186,7 +186,7 @@ Call the Skill (adjust `SKILL_DIR` if needed):
 python3 /skills/weekly-skill/scripts/extract_sources.py --input /input --out /app/output/extraction.json
 python3 /skills/weekly-skill/scripts/build_scaffold.py --input /input --out /app/output/result.json --extraction /app/output/extraction.json
 # ... read extraction.json and manuscript.md, apply passes A-E, then write findings ...
-python3 /skills/weekly-skill/scripts/validate_result.py /app/output/result.json --case /input/case.json --extraction /app/output/extraction.json
+python3 /skills/weekly-skill/scripts/validate_result.py /app/output/result.json --case /input/case.json --extraction /app/output/extraction.json --strict-grounding
 ```
 
 Illustrative output (excerpt; all fields, including `uncertainty` from the example `output_contract`, must be present in a real report):
@@ -254,4 +254,4 @@ Read on demand; the essential rules are repeated above.
 - Severity follows the rubric and is not uniformly `major`; recommendations are not labeled as defects.
 - Coverage states what was checked, partial, 待复核/needs_review, or not checked; `not_checked` and `limitations` list extraction/OCR/truncation limits.
 - The result preserves the real `case_id`, every `output_contract` field, summary counts, uncertainty, and `change_log`.
-- `validate_result.py` exits 0 with the runtime `--case` and `--extraction` arguments.
+- `validate_result.py` exits 0 with the runtime `--case`, `--extraction`, and `--strict-grounding` arguments; every available finding excerpt has a real `source_file` and matches the extracted text.
