@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Create an early, schema-valid result.json scaffold for the runtime case.
+
+Usage:
+  python3 build_scaffold.py --input /input --out /app/output/result.json \
+      [--extraction /app/output/extraction.json]
+
+The scaffold is intentionally honest: it records `status: "blocked"` with no
+findings until the reviewer replaces it with real, evidence-grounded findings.
+It exists so a valid contract-complete file is on disk from the start and so
+every runtime `output_contract` field name is preserved.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def _find_case(input_dir):
+    for rel in ("case.json", "task/case.json", "input/case.json"):
+        p = os.path.join(input_dir, rel)
+        if os.path.isfile(p):
+            return p
+    for root, _, files in os.walk(input_dir):
+        for fn in sorted(files):
+            if fn.lower() == "case.json":
+                return os.path.join(root, fn)
+    return None
+
+
+def _case_id(case, case_path):
+    if isinstance(case, dict):
+        for key in ("case_id", "caseId", "id"):
+            v = case.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip(), "case.json:%s" % key
+        for key in ("case", "task", "meta", "metadata"):
+            v = case.get(key)
+            if isinstance(v, dict):
+                cid, src = _case_id(v, case_path)
+                if cid:
+                    return cid, "%s.%s" % (key, src)
+    digest = hashlib.sha256(Path(case_path).read_bytes()).hexdigest()[:8] if case_path else "nocase"
+    return "runtime-case-%s" % digest, "derived from sha256(case.json)"
+
+
+def _contract_fields(case):
+    if not isinstance(case, dict):
+        return []
+    candidates = [case.get("output_contract"), case.get("outputContract")]
+    for key in ("task", "case", "config", "meta", "metadata"):
+        v = case.get(key)
+        if isinstance(v, dict):
+            candidates.extend([v.get("output_contract"), v.get("outputContract")])
+    fields = []
+    for c in candidates:
+        if isinstance(c, list):
+            for item in c:
+                if isinstance(item, str):
+                    fields.append(item)
+                elif isinstance(item, dict):
+                    for k in ("name", "field", "key", "id"):
+                        if isinstance(item.get(k), str):
+                            fields.append(item[k])
+                            break
+        elif isinstance(c, dict):
+            props = c.get("properties")
+            if isinstance(props, dict):
+                fields.extend(str(k) for k in props.keys())
+                continue
+            inner = False
+            for key in ("fields", "required_fields", "requiredFields", "required", "items"):
+                if isinstance(c.get(key), list):
+                    inner = True
+                    for item in c[key]:
+                        if isinstance(item, str):
+                            fields.append(item)
+                        elif isinstance(item, dict):
+                            for k in ("name", "field", "key", "id"):
+                                if isinstance(item.get(k), str):
+                                    fields.append(item[k])
+                                    break
+                elif isinstance(c.get(key), dict):
+                    inner = True
+                    fields.extend(str(k) for k in c[key].keys())
+            if not inner:
+                fields.extend(str(k) for k in c.keys())
+    out = []
+    for f in fields:
+        f = str(f or "").strip().strip("`'\" ")
+        f = re.split(r"[\[\.]", f)[0].strip().strip("`'\" ")
+        if f and f.replace("-", "_").isidentifier() and f not in out:
+            out.append(f)
+    return out
+
+
+def _defaults_for_field(name, case_id, extracted_files, now):
+    mapping = {
+        "case_id": case_id,
+        "status": "blocked",
+        "summary": {
+            "overall_assessment": "Scaffold created before review; replace with evidence-grounded findings.",
+            "critical_count": 0,
+            "major_count": 0,
+            "minor_count": 0,
+            "unassessable_count": 0,
+        },
+        "coverage": {
+            "facets": {k: {"status": "not_checkable", "issues": []} for k in (
+                "research_design", "variable_definitions", "statistical_methods",
+                "sample_size_power", "results_reporting")},
+            "lenses": {k: "not_checkable" for k in (
+                "fact_check", "citation_support", "method_design",
+                "statistical_reporting", "argument_chain", "academic_norms")},
+        },
+        "findings": [],
+        "evidence_index": [],
+        "not_checked": [],
+        "change_log": [{"time": now, "action": "scaffold created", "files": []}],
+        "limitations": ["scaffold only; review not yet performed"],
+        "self_check": {
+            "all_findings_have_location": True,
+            "all_findings_have_category_and_severity": True,
+            "uncertainty_marked": True,
+            "source_files_read": extracted_files,
+        },
+        "uncertainty": [],
+        "uncertainties": [],
+        "limitations": ["scaffold only; review not yet performed"],
+        "source_inventory": [{"file": f, "status": "pending"} for f in extracted_files],
+        "source_files": extracted_files,
+        "extraction_assessment": {"files": [{"file": f, "status": "pending"} for f in extracted_files]},
+        "review": None,
+        "report": None,
+        "notes": [],
+        "metadata": {"case_id": case_id, "created_at": now, "scaffold": True},
+    }
+    return mapping.get(name, None)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--input", default="/input")
+    ap.add_argument("--out", default="/app/output/result.json")
+    ap.add_argument("--extraction", default=None)
+    args = ap.parse_args(argv)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    case_path = _find_case(args.input)
+    case = {}
+    if case_path:
+        try:
+            case = json.loads(Path(case_path).read_text(encoding="utf-8"))
+        except Exception:
+            case = {}
+    case_id, source = _case_id(case, case_path)
+    extracted_files = []
+    if args.extraction and os.path.isfile(args.extraction):
+        try:
+            ex = json.loads(Path(args.extraction).read_text(encoding="utf-8"))
+            extracted_files = [r.get("path") for r in ex.get("files", []) if r.get("path")]
+        except Exception:
+            pass
+    contract = _contract_fields(case)
+    result = {}
+    # Always include the Skill's required schema fields first.
+    for name in ("case_id", "status", "summary", "coverage", "findings",
+                 "evidence_index", "not_checked", "change_log", "limitations", "self_check"):
+        result[name] = _defaults_for_field(name, case_id, extracted_files, now)
+    # Then preserve every runtime output_contract field name.
+    for name in contract:
+        result.setdefault(name, _defaults_for_field(name, case_id, extracted_files, now))
+    result["change_log"] = [{"time": now, "action": "scaffold created", "files": extracted_files,
+                             "case_id_source": source}]
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print("Wrote scaffold %s (case_id=%s, contract_fields=%s)"
+          % (out_path, case_id, ",".join(contract) if contract else "none"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
