@@ -10,6 +10,18 @@ for required nested fields, finding fields, allowed vocabularies, output languag
 and required review areas; map each runtime facet/area to a finding or a
 documented coverage/`not_checked` entry.
 
+## Requirement traceability
+
+Treat every explicit requirement in `/input/case.json` and `/input/task.md` as
+mandatory: each review facet/area, question, typed finding requirement,
+evidence/revision rule, required output field, language, and constraint must map
+to a finding ID, a coverage entry, or a `not_checked`/`limitations` entry with a
+concrete reason. Leave none unanswered. Record the mapping in
+`self_check.requirement_traceability` and/or inside coverage entries (extra keys
+alongside the required schema are allowed and validated only for the required
+core). When a required area passes, record `checked` and, where useful, a
+`confirmed_ok` finding so a verifier can see the area was examined.
+
 ## Finding categories
 
 | Category | Meaning | Typical severity |
@@ -62,6 +74,21 @@ Every finding must have a unique `finding_id` and include:
   possible.
 - Summary counts must equal the findings by severity; do not count suggestions
   in `unassessable_count`.
+
+## Substantive defect vs missing input
+
+| Material shows | Use | Do not |
+|-|-|-|
+| A checkable contradiction with a rule, definition, protocol criterion, or the manuscript's own numbers | `error` with rule, operands, result, tolerance | downgrade to `insufficient_evidence` because a secondary detail is absent |
+| Required detail genuinely absent or extraction limited | `insufficient_evidence` / `not_checkable` with what would resolve it | call it an error or invent a value |
+| Transparency, reproducibility, or reporting-standard gap | `reporting_or_norm` | label it a critical defect |
+| Optional improvement with no demonstrated defect | `recommendation` / `suggestion` | count it as a defect |
+| Required area checked and passing | `confirmed_ok` / `checked` coverage entry | manufacture a defect to fill space |
+
+Prioritize load-bearing claims (abstract, primary table, main conclusion):
+connect each load-bearing defect to `summary.overall_assessment` and do not pad
+with low-value issues while omitting a primary contradiction. Respect negative
+controls: when the material supports the claim, record `checked`/`confirmed_ok`.
 
 ## Numeric grounding
 

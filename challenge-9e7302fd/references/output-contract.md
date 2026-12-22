@@ -69,6 +69,21 @@ the limitation in `excerpt`/`judgment`/`limitations` so the locator is not
 overstated. `verification` must let a third party repeat numeric checks;
 include operands, formula, result, and tolerance or state `not_checkable`.
 
+## Requirement traceability
+
+Every explicit requirement in `/input/case.json` and `/input/task.md` (review
+facets/areas, questions, required finding fields, evidence/revision rules,
+required output fields, output language, constraints) must map to a finding or
+a coverage/`not_checked` entry with a concrete reason. Record the mapping in
+`self_check.requirement_traceability` and/or inside coverage entries. Additional
+keys alongside the required schema are allowed: the validator checks the
+required core fields, nested runtime paths, facets/lenses, finding fields,
+vocabularies, and excerpt grounding, and does not reject extra documented keys.
+`examples/worked-example.md` shows a validated traceability record. See
+`references/review-checklist.md` for the substantive-defect vs missing-input
+rule and `references/study-design-checklists.md` /
+`references/case-library.md` for design prompts and synthetic calibration cases.
+
 ## Validation
 
 Run:

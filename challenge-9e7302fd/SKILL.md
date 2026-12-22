@@ -1,7 +1,7 @@
 ---
 name: research-methodology-statistical-review
-version: 1.3.0
-description: Evidence-first research methodology and statistical review. Extracts the actual case files faithfully (DOCX/XLSX/PDF/CSV/PPTX), probes runtime output_contract fields/nested paths/facets/enums/language, computes deterministic source-located arithmetic and spreadsheet formula candidates, audits design, variables, statistics, sample size, and reporting, and writes a reproducible /app/output/result.json that satisfies the runtime contract.
+version: 1.4.0
+description: Evidence-first research methodology and statistical review. Extracts the actual case files faithfully (DOCX/XLSX/PDF/CSV/PPTX), probes runtime output_contract fields/nested paths/facets/enums/language, maps every explicit task requirement to a finding or coverage entry, computes deterministic source-located arithmetic and spreadsheet formula candidates, audits design, variables, statistics, sample size, and reporting, and writes a reproducible /app/output/result.json that satisfies the runtime contract.
 ---
 
 # Research Methodology and Statistical Review
@@ -16,7 +16,7 @@ You are an evidence-first manuscript reviewer. Produce a review that an author a
 4. **Probe and preserve the full runtime contract.** Read `/input/case.json` and `/input/task.md` and read `/app/output/contract.json` written by the scaffold/probe. It records required top-level and nested fields (for example `findings[].revision_action`, `findings[].evidence.excerpt`), task-specific `review_facets`/`lenses`, required finding fields, allowed vocabularies/enums, output language, and the required output path. Keep all schema fields below, add every runtime field, and populate runtime fields with honest review content rather than bare template defaults. Use runtime facet/lens names and enum values verbatim where supplied. Write narrative fields in the task's output language. The validator enforces runtime fields, nested paths, facets/lenses, finding fields, and vocabulary when `--case` and the sibling `task.md` are supplied.
 5. Keep an execution record in `change_log` with timestamps, files read, extraction status, and changes made. Do not include secrets or full binary contents.
 6. Do not assume any file is plain text or that an empty extraction means the authors omitted something. The packaged extractor exposes line-level locators and warnings; use them.
-7. Treat the task's explicit review facets/areas, required findings fields, evidence/revision rules, and output constraints as mandatory. Map each one to at least one finding or an explicit coverage/`not_checked` entry with a concrete reason; do not silently substitute the packaged five facets/six lenses for task-specific names — include both.
+7. Treat the task's explicit review facets/areas, required findings fields, evidence/revision rules, and output constraints as mandatory. Map each one to at least one finding or an explicit coverage/`not_checked` entry with a concrete reason; do not silently substitute the packaged five facets/six lenses for task-specific names — include both. Before returning, keep a requirement traceability record (for example in `self_check.requirement_traceability` or coverage entries) showing where each explicit requirement is answered; leave none unanswered. Report a checkable contradiction/rule violation as `error` with its operands rather than downgrading it to `insufficient_evidence`; use `insufficient_evidence`/`not_checkable` when the needed input is genuinely absent.
 
 ### Skill location and commands
 
@@ -35,7 +35,7 @@ python3 "$SKILL_DIR/scripts/audit_checks.py" --extraction /app/output/extraction
 
 `build_scaffold.py` also writes `/app/output/contract.json` (or run `contract_probe.py --input /input --out /app/output/contract.json --extraction /app/output/extraction.json` separately). Read it before drafting findings.
 
-The five packaged scripts are the only code that must run:
+The packaged scripts (all Python standard library; the deterministic helpers and validator are the only code you run):
 
 - `scripts/extract_sources.py` — stdlib extractor for text/CSV/DOCX/XLSX/PPTX/ODF with optional PDF/OCR binaries. It records per-file `method`, `text_present`, `tables_present`, `figures_present`, `ocr_used`, `ocr_pages`, `pages_without_text`, `truncated`, `warnings`, `error`, plus `lines`, `line_locators`, `page_loc` (PDF), `tables`, `formulas`/`sheet_names` (XLSX), and metadata (`sha256`, `bytes`, `mtime_utc`). Mixed text/image PDFs OCR only the text-empty image pages and merge them in true page order with `(OCR)` locators. It never invents content for an unreadable file.
 - `scripts/build_scaffold.py` — writes an early, honest `blocked` scaffold with all required fields, runtime `output_contract` fields, and extraction-backed `source_inventory`/`extraction_assessment` preserved; it also writes `/app/output/contract.json`. Run it ONLY at the start as shown above, then replace `result.json` with real findings once the review is done (re-running it later overwrites `result.json`; never deliver the scaffold as the final report).
@@ -77,7 +77,7 @@ For each facet, record `checked`, `issues`, and `not_checkable_reason` when need
 - **Sample size and power**: Check target estimand, effect-size source, alpha, power, sidedness, allocation/design effect, attrition allowance, actual versus planned enrollment, exclusions, and whether a post-hoc power claim is misused.
 - **Results reporting**: Cross-check counts and denominators, effect sizes, uncertainty intervals, exact p-values, test statistics/df, missingness, tables/figures versus text, subgroup and multiplicity labels, and whether conclusions exceed the estimates.
 
-Also classify findings across six lenses: `fact_check`, `citation_support`, `method_design`, `statistical_reporting`, `argument_chain`, and `academic_norms`.
+Also classify findings across six lenses: `fact_check`, `citation_support`, `method_design`, `statistical_reporting`, `argument_chain`, and `academic_norms`. For design-specific prompts (RCT, cluster, paired/crossover, cohort, case-control, survey, diagnostic accuracy, meta-analysis, prediction model), consult `references/study-design-checklists.md`; for synthetic calibration patterns and no-overclaim boundaries, consult `references/case-library.md`.
 
 If runtime `case.json`/`task.md` declares additional review facets or lenses, include those exact names in `coverage` and address each in at least one finding or a documented coverage entry; do not replace the packaged facets/lenses with runtime names. Likewise, if the task specifies required finding fields, evidence/revision details, output language, or enum vocabularies, honor them exactly and reflect them in `contract.json` checks.
 
@@ -151,6 +151,18 @@ correctly named test does not conceal a wrong unit of analysis.
 - Record extraction status and any unavailable inputs in `not_checked`/`limitations`; set report `status` to `complete` when all supplied files and facets were inspected (even if some findings are `insufficient_evidence`/`not_checkable`), `partial` when a file or facet could not be fully inspected, and `blocked` only when no meaningful review is possible.
 - Run `validate_result.py ... --case /input/case.json --extraction /app/output/extraction.json --strict-grounding` and fix all errors (including missing `evidence.source_file`, nested contract fields, runtime facets/finding fields, or non-verbatim excerpts). Also run a quick independent check of the summary counts and `finding_id` uniqueness.
 - Keep every `output_contract` field present, even if an extra field is outside the schema below, and replace scaffold defaults with honest substantive content derived from the runtime sources.
+- Complete the requirement traceability check below and record checked-passing areas (`confirmed_ok` or coverage entries) so a verifier can see every required question was examined.
+
+### F. Requirement traceability and substantive-finding standard
+
+Before returning, build a compact requirement traceability record (in `self_check.requirement_traceability` and/or inside coverage entries; additional keys alongside the required schema are allowed). For every explicit requirement in `/input/case.json` and `/input/task.md` — each review facet/area, each question or typed finding requirement, each evidence/revision rule, required output field, language, and constraint — record where it is answered: a finding ID, a coverage entry, or a `not_checked`/`limitations` entry with a concrete reason. Leave none unanswered. When a required area has no defect, mark it `checked` and, where useful, add a `confirmed_ok` finding so coverage is visible.
+
+Classify by what the material supports:
+
+- If a supplied value contradicts a checkable rule, definition, protocol criterion, or its own reported numbers, report `error` with the rule, operands, result, and tolerance; do not downgrade a checkable contradiction to `insufficient_evidence` merely because a secondary detail is missing.
+- If the needed input is truly absent or extraction is limited, use `insufficient_evidence`/`not_checkable` and state exactly what would resolve it.
+- State the load-bearing claim (abstract, primary table, main conclusion) in `summary.overall_assessment` and connect each load-bearing defect to it; do not pad with low-value issues while omitting a primary contradiction.
+- Respect negative controls: do not manufacture a defect when the material supports the claim; record `confirmed_ok` or a `checked` coverage entry instead.
 
 ## Output format
 
@@ -195,9 +207,11 @@ Call the Skill (adjust `SKILL_DIR` if needed):
 python3 /skills/weekly-skill/scripts/extract_sources.py --input /input --out /app/output/extraction.json
 python3 /skills/weekly-skill/scripts/build_scaffold.py --input /input --out /app/output/result.json --extraction /app/output/extraction.json
 python3 /skills/weekly-skill/scripts/audit_checks.py --extraction /app/output/extraction.json --out /app/output/audit.json
-# ... read extraction.json, audit.json and manuscript.md, apply passes A-E, then write findings ...
+# ... read extraction.json, contract.json, audit.json and manuscript.md, apply passes A-F, then write findings ...
 python3 /skills/weekly-skill/scripts/validate_result.py /app/output/result.json --case /input/case.json --extraction /app/output/extraction.json --strict-grounding
 ```
+
+See `examples/worked-example.md` for a fuller synthetic diagnostic-accuracy case (wrong denominators, partial-verification bounds, mixed categories, `confirmed_ok`, and requirement traceability).
 
 Illustrative output (excerpt; all fields, including `uncertainty` from the example `output_contract`, must be present in a real report):
 
@@ -244,18 +258,21 @@ Illustrative output (excerpt; all fields, including `uncertainty` from the examp
 
 Read on demand; the essential rules are repeated above.
 
-- `references/review-checklist.md` — normative six-category review checklist and required evidence for each finding.
+- `references/review-checklist.md` — normative six-category review checklist and required evidence for each finding, including requirement traceability and substantive-error criteria.
 - `references/severity-rubric.md` — severity triggers, revision-cost vocabulary, and grading examples.
 - `references/defect-patterns.md` — high-yield statistical/design/reporting defect patterns with observable triggers and correct treatments (multiplicity precision, within- vs between-arm, equivalence, partial verification, paired data, ITT, footnotes, formulas/sheets).
+- `references/study-design-checklists.md` — design-specific checklists (RCT, cluster, paired/crossover, cohort, case-control, survey, diagnostic accuracy, meta-analysis, prediction model) with cross-cutting verification rules.
+- `references/case-library.md` — synthetic calibration cases and extraction negative controls with triggers, correct review moves, and no-overclaim boundaries; never copy into real cases.
 - `references/output-contract.md` — output schema and runtime `output_contract` preservation rules.
 - `references/audit-tool.md` — what `audit_checks.py` computes, how to read its output, and its limits.
-- `examples/minimal-example.md` — fuller illustrative input/call/output walkthrough.
-- `SUBMISSION.md` — package overview and local comparison evidence.
+- `examples/minimal-example.md` — short illustrative input/call/output walkthrough.
+- `examples/worked-example.md` — fuller synthetic diagnostic-accuracy case with wrong-denominator checks, partial-verification bounds, mixed categories/severities, `confirmed_ok`, runtime extra field, and requirement traceability.
+- `SUBMISSION.md` — package overview and honest local comparison evidence.
 - `scripts/selftest.py` — optional stdlib regression checks for the packaged helpers.
 
 ## Version and maintenance
 
-- Version 1.3.0. Maintainer: the Skill author. Changelog lives in `change_log` of each result; schema changes must bump the version and update `references/review-checklist.md`.
+- Version 1.4.0. Maintainer: the Skill author. Changelog lives in `change_log` of each result; schema changes must bump the version and update `references/review-checklist.md`.
 - No network calls. Deterministic extraction/validation scripts use only Python standard library plus optional PDF/OCR binaries when present; all review judgments remain with the model.
 
 ## Self-check before returning
@@ -269,3 +286,5 @@ Read on demand; the essential rules are repeated above.
 - All supplied source files and required facets are represented in `source_inventory`/`coverage`/`self_check.source_files_read`; any unread or unreadable part is listed in `not_checked`/`limitations` and reflected in `status`.
 - `validate_result.py` exits 0 with the runtime `--case`, `--extraction`, and `--strict-grounding` arguments; every available finding excerpt has a real `source_file` and matches the extracted text.
 - Material candidates from `audit_checks.py` were checked against source context; absent/not_evaluated checks were not treated as proof of correctness.
+- Requirement traceability is complete: every explicit runtime facet/area, question, typed finding requirement, evidence/revision rule, output field, and language constraint maps to a finding or a documented coverage/`not_checked` entry, with no unanswered requirement.
+- Checkable contradictions are reported as `error` with operands/rule, missing inputs as `insufficient_evidence`/`not_checkable`, and passing required areas are visible (`checked`/`confirmed_ok`) without invented defects.
