@@ -135,14 +135,14 @@ def extract_plain(path, kind="text"):
     if encoding in ("utf-8-replace",):
         rec["warnings"].append("UTF-8 replacement characters present; file may be binary or use an unsupported encoding")
     if kind == "csv":
-        csv_rec = _extract_csv_table(text, encoding)
+        csv_rec = _extract_csv_table(text, encoding, path.lower().endswith(".tsv"))
         csv_warnings = csv_rec.pop("warnings", [])
         rec.update(csv_rec)
         rec["warnings"].extend(csv_warnings)
     return rec
 
 
-def _extract_csv_table(text, encoding):
+def _extract_csv_table(text, encoding, tsv=False):
     sample = text[:8192]
     dialect = None
     try:
@@ -151,7 +151,16 @@ def _extract_csv_table(text, encoding):
         dialect = None
     rows = []
     error = None
+    warnings = []
     try:
+        if tsv:
+            header = next((r for r in csv.reader(io.StringIO(text), dialect="excel-tab") if r), [])
+            if len(header) > 1:
+                if getattr(dialect, "delimiter", None) != "\t":
+                    warnings.append("Delimiter detection uncertain or conflicts with TSV header; using tabs. Verify columns against source.")
+                dialect = csv.excel_tab
+            elif header:
+                warnings.append("No tab separator in TSV header; verify detected columns against source.")
         reader = csv.reader(io.StringIO(text), dialect) if dialect is not None else csv.reader(io.StringIO(text))
         for i, row in enumerate(reader):
             if i >= MAX_XLSX_ROWS:
@@ -165,7 +174,7 @@ def _extract_csv_table(text, encoding):
         "csv_delimiter": getattr(dialect, "delimiter", None) if dialect is not None else ",",
         "csv_rows": rows,
         "method": "csv-decoded",
-        "warnings": (["CSV dialect auto-detect failed; parsed as comma-separated"] if dialect is None and rows and "\t" not in text[:200] else []) + ([error] if error else []),
+        "warnings": warnings + (["CSV dialect auto-detect failed; parsed as comma-separated"] if dialect is None and rows and "\t" not in text[:200] else []) + ([error] if error else []),
     }
 
 
@@ -1069,7 +1078,17 @@ def _pdf_page_count(data):
     return n if n else None
 
 
-def _pdf_ocr_pages(path, page_count=None):
+def _pdf_ocr_page_groups(page_nums):
+    groups = []
+    for page_num in sorted(set(page_nums)):
+        if groups and page_num == groups[-1][1] + 1:
+            groups[-1] = (groups[-1][0], page_num)
+        else:
+            groups.append((page_num, page_num))
+    return groups
+
+
+def _pdf_ocr_pages(path, page_count=None, pages=None):
     pdftoppm = shutil.which("pdftoppm")
     tesseract = shutil.which("tesseract")
     if not pdftoppm or not tesseract:
@@ -1078,23 +1097,43 @@ def _pdf_ocr_pages(path, page_count=None):
     rc, out, _ = _run([tesseract, "--list-langs"], timeout=20)
     if rc == 0 and b"chi_sim" in out:
         langs = "eng+chi_sim"
+    requested = None
+    if pages is not None:
+        requested = sorted({int(p) for p in pages if isinstance(p, int) and p >= 1})
+        selected = requested[:MAX_OCR_PAGES]
+        if not selected:
+            return [], False, "OCR requested with no eligible page numbers"
+    else:
+        max_pages = min(MAX_OCR_PAGES, page_count) if page_count else MAX_OCR_PAGES
+        selected = list(range(1, max_pages + 1))
+    if not selected:
+        return [], False, "OCR had no page numbers to render"
     tmp = tempfile.mkdtemp(prefix="skill-ocr-")
     deadline = time.monotonic() + OCR_DEADLINE_SECONDS
-    max_pages = min(MAX_OCR_PAGES, page_count) if page_count else MAX_OCR_PAGES
+    render_errors = []
     try:
-        prefix = os.path.join(tmp, "page")
-        remaining = max(5, int(deadline - time.monotonic()))
-        rc, out, err = _run([pdftoppm, "-r", "200", "-png", "-f", "1", "-l", str(max_pages), path, prefix],
-                            timeout=min(180, remaining))
-        if rc != 0:
-            return [], False, "pdftoppm failed: %s" % err.decode("utf-8", "replace")[:200]
+        for first, last in _pdf_ocr_page_groups(selected):
+            prefix = os.path.join(tmp, "page-%d" % first)
+            remaining = max(5, int(deadline - time.monotonic()))
+            rc, out, err = _run([pdftoppm, "-r", "200", "-png", "-f", str(first), "-l", str(last), path, prefix],
+                                timeout=min(180, remaining))
+            if rc != 0:
+                render_errors.append("pages %d-%d: %s" % (first, last, err.decode("utf-8", "replace")[:160]))
         files = []
+        selected_set = set(selected)
         for fn in os.listdir(tmp):
-            m = re.match(r"page-(\d+)\.png$", fn)
+            m = re.search(r"-(\d+)\.png$", fn)
             if m:
-                files.append((int(m.group(1)), os.path.join(tmp, fn)))
+                num = int(m.group(1))
+                if num in selected_set:
+                    files.append((num, os.path.join(tmp, fn)))
         files.sort()
-        pages = []
+        if not files:
+            note = "pdftoppm produced no page images"
+            if render_errors:
+                note += " (%s)" % "; ".join(render_errors[:3])
+            return [], False, note
+        pages_out = []
         stopped_early = False
         for num, fn in files:
             remaining = deadline - time.monotonic()
@@ -1106,16 +1145,19 @@ def _pdf_ocr_pages(path, page_count=None):
             if rc == 0:
                 text = out.decode("utf-8", "replace").strip()
                 if text:
-                    pages.append((num, _lines_from_text(text)))
-        note = ("OCR via tesseract (%s); text may contain recognition errors" % langs) if pages else "OCR produced no text"
+                    pages_out.append((num, _lines_from_text(text)))
+        note = ("OCR via tesseract (%s); text may contain recognition errors" % langs) if pages_out else "OCR produced no text"
+        if render_errors:
+            note += "; pdftoppm failed for %s" % "; ".join(render_errors[:3])
         if stopped_early:
             note += "; OCR stopped at the %ds safety deadline before all rendered pages were transcribed" % OCR_DEADLINE_SECONDS
-        if page_count and page_count > max_pages:
-            note += "; only the first %d of %d pages were eligible for OCR" % (max_pages, page_count)
-        return pages, bool(pages), note
+        if pages is None and page_count and page_count > len(selected):
+            note += "; only the first %d of %d pages were eligible for OCR" % (len(selected), page_count)
+        elif pages is not None and requested is not None and len(requested) > len(selected):
+            note += "; only the first %d of %d selected pages were eligible for OCR" % (len(selected), len(requested))
+        return pages_out, bool(pages_out), note
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-
 
 def extract_pdf(path):
     data = open(path, "rb").read()
@@ -1129,9 +1171,8 @@ def extract_pdf(path):
             page_chunks = text.split("\f")
             if page_chunks and page_chunks[-1] == "":
                 page_chunks = page_chunks[:-1]
-            lines = []
-            locators = []
-            page_loc = []
+            page_count = len(page_chunks)
+            per_page = {}
             empty_pages = []
             for page_num, chunk in enumerate(page_chunks, 1):
                 page_lines = _lines_from_text(chunk)
@@ -1139,27 +1180,54 @@ def extract_pdf(path):
                     page_lines.pop(0)
                 while page_lines and not page_lines[-1].strip():
                     page_lines.pop()
+                per_page[page_num] = page_lines
                 if not page_lines:
                     empty_pages.append(page_num)
-                for ln in page_lines:
-                    lines.append(ln)
-                    locators.append("page %d" % page_num)
-                    page_loc.append(page_num)
-            if empty_pages:
+            ocr_map = {}
+            ocr_note = ""
+            if empty_pages and figures:
+                ocr_results, _, ocr_note = _pdf_ocr_pages(path, page_count=page_count, pages=empty_pages)
+                ocr_map = {p: ls for p, ls in ocr_results if any(x.strip() for x in ls)}
+            lines = []
+            locators = []
+            page_loc = []
+            for page_num in range(1, page_count + 1):
+                if page_num in ocr_map:
+                    for ln in ocr_map[page_num]:
+                        if not ln.strip():
+                            continue
+                        lines.append(ln)
+                        locators.append("page %d (OCR)" % page_num)
+                        page_loc.append(page_num)
+                else:
+                    for ln in per_page.get(page_num, []):
+                        lines.append(ln)
+                        locators.append("page %d" % page_num)
+                        page_loc.append(page_num)
+            remaining_empty = [p for p in empty_pages if p not in ocr_map]
+            if ocr_map:
+                warnings.append(ocr_note)
+            elif empty_pages and figures and ocr_note:
+                warnings.append(
+                    "OCR attempted for page(s) %s but unavailable or produced no text: %s" %
+                    (",".join(str(x) for x in empty_pages[:20]) + (" ..." if len(empty_pages) > 20 else ""), ocr_note))
+            if remaining_empty:
                 warnings.append(
                     "pdftotext returned no text for page(s) %s; these may be image-only/scanned pages and were not OCR'd in this pass" %
-                    ",".join(str(x) for x in empty_pages[:20]) + (" ..." if len(empty_pages) > 20 else ""))
+                    ",".join(str(x) for x in remaining_empty[:20]) + (" ..." if len(remaining_empty) > 20 else ""))
             if lines:
                 return {
-                    "method": "pdftotext-layout",
+                    "method": "pdftotext-layout+ocr" if ocr_map else "pdftotext-layout",
                     "lines": lines,
                     "line_locators": locators,
                     "page_loc": page_loc,
-                    "page_count": len(page_chunks),
-                    "pages_without_text": empty_pages,
+                    "page_count": page_count,
+                    "pages_without_text": remaining_empty,
                     "text_present": True,
                     "tables_present": None,
                     "figures_present": figures,
+                    "ocr_used": bool(ocr_map),
+                    "ocr_pages": sorted(ocr_map),
                     "warnings": warnings,
                 }
         else:

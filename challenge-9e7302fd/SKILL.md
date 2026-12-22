@@ -1,7 +1,7 @@
 ---
 name: research-methodology-statistical-review
-version: 1.1.0
-description: Evidence-first research methodology and statistical review. Extracts the actual case files faithfully (DOCX/XLSX/PDF/CSV/PPTX), audits design, variables, statistics, sample size, and reporting, recomputes what is checkable, and writes a reproducible /app/output/result.json that preserves the runtime output_contract.
+version: 1.2.0
+description: Evidence-first research methodology and statistical review. Extracts the actual case files faithfully (DOCX/XLSX/PDF/CSV/PPTX), computes deterministic source-located arithmetic and spreadsheet formula candidates, audits design, variables, statistics, sample size, and reporting, and writes a reproducible /app/output/result.json that preserves the runtime output_contract.
 ---
 
 # Research Methodology and Statistical Review
@@ -29,24 +29,27 @@ fi
 mkdir -p /app/output
 python3 "$SKILL_DIR/scripts/extract_sources.py" --input /input --out /app/output/extraction.json
 python3 "$SKILL_DIR/scripts/build_scaffold.py" --input /input --out /app/output/result.json --extraction /app/output/extraction.json
+python3 "$SKILL_DIR/scripts/audit_checks.py" --extraction /app/output/extraction.json --out /app/output/audit.json
 ```
 
-The three packaged scripts are the only code that must run:
+The four packaged scripts are the only code that must run:
 
-- `scripts/extract_sources.py` — stdlib extractor for text/CSV/DOCX/XLSX/PPTX/ODF with optional PDF/OCR binaries. It records per-file `method`, `text_present`, `tables_present`, `figures_present`, `ocr_used`, `truncated`, `warnings`, `error`, plus `lines`, `line_locators`, `page_loc` (PDF), `tables`, `formulas`/`sheet_names` (XLSX), and metadata (`sha256`, `bytes`, `mtime_utc`). It never invents content for an unreadable file.
+- `scripts/extract_sources.py` — stdlib extractor for text/CSV/DOCX/XLSX/PPTX/ODF with optional PDF/OCR binaries. It records per-file `method`, `text_present`, `tables_present`, `figures_present`, `ocr_used`, `ocr_pages`, `pages_without_text`, `truncated`, `warnings`, `error`, plus `lines`, `line_locators`, `page_loc` (PDF), `tables`, `formulas`/`sheet_names` (XLSX), and metadata (`sha256`, `bytes`, `mtime_utc`). Mixed text/image PDFs OCR only the text-empty image pages and merge them in true page order with `(OCR)` locators. It never invents content for an unreadable file.
 - `scripts/build_scaffold.py` — writes an early, honest `blocked` scaffold with all required fields and runtime `output_contract` fields preserved; run it ONLY at the start as shown above, then replace it with real findings once the review is done (re-running it later overwrites `result.json`).
+- `scripts/audit_checks.py` — deterministic, source-located arithmetic candidates from `extraction.json`: file/extraction overview, every explicit `a/b` fraction, displayed `estimate [lower, upper]` bounds, and XLSX formulas evaluated from referenced cells and compared with cached values. Output is evidence for the reviewer, not a verdict; read it alongside the source text and record any material result in the finding's `verification`.
 - `scripts/validate_result.py` — contract self-check. Run it with the runtime case and extraction files:
   `python3 "$SKILL_DIR/scripts/validate_result.py" /app/output/result.json --case /input/case.json --extraction /app/output/extraction.json --strict-grounding`
   Exit 0 means required/`output_contract` fields (from case.json and task.md), five facets, six lenses, finding fields, unique `finding_id`, non-placeholder `case_id`, summary counts, numeric-evidence rules, and verbatim excerpt grounding are satisfied. Fix every ERROR and re-run until exit 0 before finishing; do not omit `--strict-grounding` on the final run. Warnings flag remaining style issues; fix them when feasible.
+- `scripts/selftest.py` — optional stdlib regression suite for the helpers (synthetic CSV/TSV/DOCX/XLSX mixed-PDF OCR, scaffold/validator). It needs no network and does not touch `/input` or `/app/output`; run it when validating the Skill package itself.
 
 ## Extraction quality gate
 
 Before making scientific judgments, record an extraction assessment for each source file with `text_present`, `tables_present`, `figures_present`, and `ocr_used`. Also read each file's `warnings` and `truncated`/`error` fields from `/app/output/extraction.json`.
 
-- If a PDF has no selectable text, OCR is attempted when `pdftoppm`/`tesseract` exist; record `ocr_used` and treat low-confidence OCR as a limitation. Never cite a page number that the extractor marks as unverified; never convert an unreadable value into zero or a missing row into a negative finding.
+- If a PDF has no selectable text, OCR is attempted when `pdftoppm`/`tesseract` exist; record `ocr_used`/`ocr_pages` and treat low-confidence OCR as a limitation. If a PDF mixes selectable text with image-only pages, the extractor OCRs the text-empty pages (up to the 6-page/120s safety budget) and merges them in page order with `page N (OCR)` locators; check `pages_without_text` and warnings for pages that could not be transcribed. Never cite a page number that the extractor marks as unverified; never convert an unreadable value into zero or a missing row into a negative finding.
 - **DOCX:** the extractor returns the current document text: insertions are included and deleted tracked-change text is excluded. If `warnings` says tracked changes are present, review the current text and do not flag a deleted value as if it were current. Footnote/endnote/comment lines are appended with explicit locators (`footnote N: ...`) and often contain test specifications (for example one-sided vs two-sided) that change the result; read them.
 - **XLSX:** the extractor preserves workbook sheet names and order, cell coordinates, shared and inline strings, and both the formula and the cached value (`cell [formula: =...]`). Cached values are not necessarily recalculated. Recompute any formula that drives a claim, compare it with the cached value, and cite the sheet name and cell reference. Never treat sheet-file numeric order as the primary/sensitivity order; use the displayed sheet name.
-- **PDF:** `page_loc` and `line_locators` carry the true page number when a parser succeeded. If a warning says page mapping is unverified or `page_loc` is absent, cite section/paragraph instead of a page number.
+- **PDF:** `page_loc` and `line_locators` carry the true page number when a parser succeeded; merged OCR pages are marked `(OCR)` and keep their true page number. If a warning says page mapping is unverified or `page_loc` is absent, cite section/paragraph instead of a page number.
 - **CSV/text:** the extractor detects encoding (UTF-8, UTF-16, GB18030, Big5, ...). If replacement characters or truncation warnings appear, mark dependent checks `partial`/`not_checkable`; if `truncated: true`, review the retained head and tail and state that the middle was omitted.
 - **Images/PPTX/ODS:** images are OCR'd only when tesseract is available; otherwise record them as figures with a limitation. PPTX/ODF tables are extracted as text rows.
 
@@ -117,7 +120,7 @@ For every finding provide:
 
 ### D. Reconcile before finalizing
 
-Run deterministic checks where possible: totals and percentages, group sums, denominators, confidence-interval direction, p-value/statistic consistency, duplicate identifiers, sample-flow counts, and table/text agreement. Flag contradictions as separate findings with both locations. Check that every required facet and lens has a status, even when `not_checkable`.
+Run deterministic checks where possible: totals and percentages, group sums, denominators, confidence-interval direction, p-value/statistic consistency, duplicate identifiers, sample-flow counts, and table/text agreement. Run `scripts/audit_checks.py` on `extraction.json` and inspect `ratio_candidates`, `interval_candidates`, and `formula_checks`; treat them as candidates to verify against source context, not automatic findings. Flag contradictions as separate findings with both locations. Check that every required facet and lens has a status, even when `not_checkable`.
 
 For every numeric reconciliation, preserve a compact calculation record in the
 finding evidence or verification text. Use the reported operands, formula, result,
@@ -185,7 +188,8 @@ Call the Skill (adjust `SKILL_DIR` if needed):
 ```bash
 python3 /skills/weekly-skill/scripts/extract_sources.py --input /input --out /app/output/extraction.json
 python3 /skills/weekly-skill/scripts/build_scaffold.py --input /input --out /app/output/result.json --extraction /app/output/extraction.json
-# ... read extraction.json and manuscript.md, apply passes A-E, then write findings ...
+python3 /skills/weekly-skill/scripts/audit_checks.py --extraction /app/output/extraction.json --out /app/output/audit.json
+# ... read extraction.json, audit.json and manuscript.md, apply passes A-E, then write findings ...
 python3 /skills/weekly-skill/scripts/validate_result.py /app/output/result.json --case /input/case.json --extraction /app/output/extraction.json --strict-grounding
 ```
 
@@ -238,12 +242,14 @@ Read on demand; the essential rules are repeated above.
 - `references/severity-rubric.md` — severity triggers, revision-cost vocabulary, and grading examples.
 - `references/defect-patterns.md` — high-yield statistical/design/reporting defect patterns with observable triggers and correct treatments (multiplicity precision, within- vs between-arm, equivalence, partial verification, paired data, ITT, footnotes, formulas/sheets).
 - `references/output-contract.md` — output schema and runtime `output_contract` preservation rules.
+- `references/audit-tool.md` — what `audit_checks.py` computes, how to read its output, and its limits.
 - `examples/minimal-example.md` — fuller illustrative input/call/output walkthrough.
 - `SUBMISSION.md` — package overview and local comparison evidence.
+- `scripts/selftest.py` — optional stdlib regression checks for the packaged helpers.
 
 ## Version and maintenance
 
-- Version 1.1.0. Maintainer: the Skill author. Changelog lives in `change_log` of each result; schema changes must bump the version and update `references/review-checklist.md`.
+- Version 1.2.0. Maintainer: the Skill author. Changelog lives in `change_log` of each result; schema changes must bump the version and update `references/review-checklist.md`.
 - No network calls. Deterministic extraction/validation scripts use only Python standard library plus optional PDF/OCR binaries when present; all review judgments remain with the model.
 
 ## Self-check before returning
@@ -255,3 +261,4 @@ Read on demand; the essential rules are repeated above.
 - Coverage states what was checked, partial, 待复核/needs_review, or not checked; `not_checked` and `limitations` list extraction/OCR/truncation limits.
 - The result preserves the real `case_id`, every `output_contract` field, summary counts, uncertainty, and `change_log`.
 - `validate_result.py` exits 0 with the runtime `--case`, `--extraction`, and `--strict-grounding` arguments; every available finding excerpt has a real `source_file` and matches the extracted text.
+- Material candidates from `audit_checks.py` were checked against source context; absent/not_evaluated checks were not treated as proof of correctness.
