@@ -277,11 +277,47 @@ def _defaults_for_field(name, case_id, extracted_files, now):
     return _default_for_unknown(name)
 
 
+def _inventory_from_extraction(extraction):
+    records = []
+    if isinstance(extraction, dict):
+        for rec in extraction.get("files", []) or []:
+            if not isinstance(rec, dict) or not rec.get("path"):
+                continue
+            text_present = bool(rec.get("text_present"))
+            tables_present = bool(rec.get("tables_present"))
+            figures_present = bool(rec.get("figures_present"))
+            error = rec.get("error")
+            if error:
+                status = "unreadable"
+            elif text_present or tables_present or figures_present or rec.get("formulas"):
+                status = "extracted"
+            elif rec.get("truncated"):
+                status = "partial"
+            else:
+                status = "empty"
+            warnings = rec.get("warnings") or []
+            records.append({
+                "file": rec.get("path"),
+                "status": status,
+                "method": rec.get("method"),
+                "text_present": text_present,
+                "tables_present": tables_present,
+                "figures_present": figures_present,
+                "ocr_used": bool(rec.get("ocr_used")),
+                "truncated": bool(rec.get("truncated")),
+                "warning_count": len(warnings) if isinstance(warnings, list) else 0,
+                "error": error,
+            })
+    return records
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--input", default="/input")
     ap.add_argument("--out", default="/app/output/result.json")
     ap.add_argument("--extraction", default=None)
+    ap.add_argument("--contract-out", default=None,
+                    help="Runtime contract plan output (default: contract.json next to result.json)")
     args = ap.parse_args(argv)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     case_path = _find_case(args.input)
@@ -293,12 +329,32 @@ def main(argv=None):
             case = {}
     case_id, source = _case_id(case, case_path)
     extracted_files = []
+    extraction = {}
     if args.extraction and os.path.isfile(args.extraction):
         try:
-            ex = json.loads(Path(args.extraction).read_text(encoding="utf-8"))
-            extracted_files = [r.get("path") for r in ex.get("files", []) if r.get("path")]
+            extraction = json.loads(Path(args.extraction).read_text(encoding="utf-8"))
+            extracted_files = [r.get("path") for r in extraction.get("files", []) if r.get("path")]
         except Exception:
             pass
+    inventory = _inventory_from_extraction(extraction)
+    contract_path = args.contract_out
+    if not contract_path:
+        contract_path = str(Path(args.out).with_name("contract.json"))
+    try:
+        import contract_probe
+        task_path = _find_task(args.input)
+        task_text = Path(task_path).read_text(encoding="utf-8", errors="replace") if task_path else ""
+        contract_plan = contract_probe.analyze_contract(
+            case, task_text, case_path=case_path, case_id=case_id,
+            case_id_source=source, extraction=extraction, input_dir=args.input,
+        )
+        contract_plan["output_path"] = args.out
+        Path(contract_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(contract_path).write_text(
+            json.dumps(contract_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except Exception as exc:
+        print("WARNING: contract plan could not be written: %s" % exc, file=sys.stderr)
+        contract_path = None
     contract = _contract_fields(case)
     task_path = _find_task(args.input)
     if task_path:
@@ -317,13 +373,23 @@ def main(argv=None):
     # Then preserve every runtime output_contract field name.
     for name in contract:
         result.setdefault(name, _defaults_for_field(name, case_id, extracted_files, now))
+    if inventory:
+        result["source_inventory"] = inventory
+        result["source_files"] = extracted_files
+        result["extraction_assessment"] = {
+            "files": inventory,
+            "read_count": sum(1 for r in inventory if r["status"] == "extracted"),
+            "unreadable_count": sum(1 for r in inventory if r["status"] == "unreadable"),
+            "truncated_count": sum(1 for r in inventory if r["truncated"]),
+        }
     result["change_log"] = [{"time": now, "action": "scaffold created", "files": extracted_files,
                              "case_id_source": source}]
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print("Wrote scaffold %s (case_id=%s, contract_fields=%s)"
-          % (out_path, case_id, ",".join(contract) if contract else "none"))
+    print("Wrote scaffold %s (case_id=%s, contract_fields=%s%s)"
+          % (out_path, case_id, ",".join(contract) if contract else "none",
+             ", contract_plan=%s" % contract_path if contract_path else ""))
     return 0
 
 

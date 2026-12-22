@@ -22,6 +22,7 @@ Exit code 0 = contract satisfied (warnings allowed unless strict), 1 = rejected.
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -341,6 +342,60 @@ def task_contract_fields(text):
     return out
 
 
+def _value_present(value):
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return True
+
+
+def _runtime_context(case, task_text, case_path, extraction):
+    try:
+        import contract_probe
+    except Exception:
+        return {}
+    try:
+        return contract_probe.analyze_contract(
+            case or {}, task_text or "", case_path=case_path,
+            extraction=extraction or {}, input_dir=None,
+        )
+    except Exception:
+        return {}
+
+
+def _check_nested_value(data, entry):
+    root = entry.get("root")
+    keys = entry.get("keys") or []
+    if not root or not keys:
+        return None
+    if root == "findings":
+        findings = data.get("findings")
+        if not isinstance(findings, list):
+            return "findings must be an array for contract path %s" % entry.get("path")
+        for index, finding in enumerate(findings, 1):
+            if not isinstance(finding, dict):
+                return "finding %d must be an object for contract path %s" % (index, entry.get("path"))
+            current = finding
+            for key in keys:
+                if not isinstance(current, dict) or key not in current:
+                    return "finding %d missing nested contract field %s" % (index, entry.get("path"))
+                current = current[key]
+            if not _value_present(current):
+                return "finding %d has empty nested contract field %s" % (index, entry.get("path"))
+        return None
+    current = data.get(root)
+    if not isinstance(current, dict):
+        return "missing nested contract path %s" % entry.get("path")
+    for key in keys:
+        if not isinstance(current, dict) or key not in current:
+            return "missing nested contract path %s" % entry.get("path")
+        current = current[key]
+    if not _value_present(current):
+        return "empty nested contract path %s" % entry.get("path")
+    return None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("result")
@@ -363,9 +418,17 @@ def main(argv=None):
     if missing:
         return fail("missing top-level fields: " + ", ".join(sorted(missing)))
 
+    extraction_data = {}
+    if args.extraction:
+        try:
+            extraction_data = json.loads(Path(args.extraction).read_text(encoding="utf-8"))
+        except Exception as exc:
+            return fail("invalid extraction.json: %s" % exc)
+
     case = None
     contract_fields = []
     expected_case_id = None
+    task_text = ""
     if args.case:
         try:
             case = json.loads(Path(args.case).read_text(encoding="utf-8"))
@@ -382,14 +445,68 @@ def main(argv=None):
     for tp in task_paths:
         try:
             if tp.is_file():
-                for f in task_contract_fields(tp.read_text(encoding="utf-8", errors="replace")):
+                content = tp.read_text(encoding="utf-8", errors="replace")
+                task_text += "\n" + content
+                for f in task_contract_fields(content):
                     if f not in contract_fields:
                         contract_fields.append(f)
         except Exception as exc:
             warnings.append("could not read task instructions %s: %s" % (tp, exc))
+
+    runtime = _runtime_context(case if case is not None else {}, task_text, args.case, extraction_data)
+    for f in runtime.get("required_fields", []):
+        if isinstance(f, str) and f and f not in contract_fields:
+            contract_fields.append(f)
     missing_contract = [f for f in contract_fields if f not in data]
     if missing_contract:
         return fail("missing output_contract field(s): " + ", ".join(missing_contract))
+
+    nested_fields = runtime.get("required_nested_fields", [])
+    for entry in nested_fields:
+        problem = _check_nested_value(data, entry)
+        if problem:
+            return fail(problem)
+
+    structured_facets = [str(x) for x in runtime.get("structured_facets", []) if str(x).strip()]
+    structured_lenses = [str(x) for x in runtime.get("structured_lenses", []) if str(x).strip()]
+    allowed_values = runtime.get("allowed_values", {}) or {}
+    facet_allowed = set(FACETS) | {str(x) for x in structured_facets} | {
+        str(x) for x in allowed_values.get("facet", [])}
+    lens_allowed = set(LENSES) | {str(x) for x in structured_lenses} | {
+        str(x) for x in allowed_values.get("lens", [])}
+    category_allowed = set(CATEGORIES) | {str(x) for x in allowed_values.get("category", [])}
+    severity_allowed = set(SEVERITIES) | {str(x) for x in allowed_values.get("severity", [])}
+    required_finding_fields = [str(x) for x in runtime.get("required_finding_fields", []) if str(x).strip()]
+
+    # Known semantic contract fields should carry runtime content, not bare defaults.
+    if extraction_data:
+        extracted_paths = [str(r.get("path")) for r in extraction_data.get("files", [])
+                           if isinstance(r, dict) and r.get("path")
+                           and os.path.basename(str(r.get("path"))).lower() not in {"case.json", "task.md"}]
+        if "source_inventory" in data:
+            inv = data.get("source_inventory")
+            if isinstance(inv, list):
+                listed = {str(x.get("file") or x.get("path")) for x in inv if isinstance(x, dict)}
+                listed.discard("None")
+                missing_files = [f for f in extracted_paths if f not in listed]
+                if missing_files:
+                    warnings.append("source_inventory does not list extraction file(s): " + ", ".join(missing_files))
+                if not inv and extracted_paths and data.get("status") != "blocked":
+                    return fail("source_inventory is empty while extraction has files; populate it from extraction.json")
+        if "source_files" in data:
+            sf = data.get("source_files")
+            if isinstance(sf, list) and not sf and extracted_paths and data.get("status") != "blocked":
+                return fail("source_files is empty while extraction has files; list the inspected source files")
+    for field in contract_fields:
+        if field in REQUIRED or field in {"uncertainty", "uncertainties"}:
+            continue
+        value = data.get(field)
+        if value in (None, "", [], {}) and isinstance(value, (list, dict, str)):
+            warnings.append("required contract field %s is empty/default; populate it with runtime content" % field)
+    if data.get("status") != "blocked":
+        blob = json.dumps(data, ensure_ascii=False)
+        if "Scaffold created before review" in blob or "scaffold only; review not yet performed" in blob:
+            return fail("result still contains scaffold placeholder text; replace it with real review content")
 
     cid = data["case_id"]
     if (not isinstance(cid, str) or not cid.strip()
@@ -408,17 +525,24 @@ def main(argv=None):
         return fail("coverage must be an object")
     facets = cov.get("facets", {})
     lenses = cov.get("lenses", {})
-    if not isinstance(facets, dict) or set(facets) < FACETS:
-        return fail("coverage.facets must contain all five facets")
-    if not isinstance(lenses, dict) or set(lenses) < LENSES:
-        return fail("coverage.lenses must contain all six lenses")
+    required_facets = set(FACETS) | set(structured_facets)
+    required_lenses = set(LENSES) | set(structured_lenses)
+    if not isinstance(facets, dict) or set(facets) < required_facets:
+        missing_runtime = sorted(required_facets - set(facets) if isinstance(facets, dict) else required_facets)
+        return fail("coverage.facets must contain all required facets; missing: "
+                    + ", ".join(missing_runtime))
+    if not isinstance(lenses, dict) or set(lenses) < required_lenses:
+        missing_runtime = sorted(required_lenses - set(lenses) if isinstance(lenses, dict) else required_lenses)
+        return fail("coverage.lenses must contain all required lenses; missing: "
+                    + ", ".join(missing_runtime))
     for name, entry in facets.items():
         st = entry.get("status") if isinstance(entry, dict) else entry
         if st not in COVERAGE_STATUS:
             return fail("coverage facet %s has invalid status" % name)
         if isinstance(entry, dict) and "issues" in entry and not isinstance(entry["issues"], list):
             return fail("coverage facet %s issues must be an array" % name)
-    for name, st in lenses.items():
+    for name, entry in lenses.items():
+        st = entry.get("status") if isinstance(entry, dict) else entry
         if st not in COVERAGE_STATUS:
             return fail("coverage lens %s has invalid status" % name)
     if status == "complete" and any(
@@ -432,7 +556,7 @@ def main(argv=None):
     if not findings and status != "blocked":
         warnings.append("findings is empty but status != blocked; confirm that a clean review was intended")
 
-    severity_tally = {v: 0 for v in SEVERITIES}
+    severity_tally = {v: 0 for v in severity_allowed}
     seen_ids = set()
     for i, f in enumerate(findings, 1):
         if not isinstance(f, dict):
@@ -450,15 +574,18 @@ def main(argv=None):
                     "status", "confidence"):
             if not isinstance(f.get(key), str) or not f.get(key).strip():
                 return fail("finding %d has empty %s" % (i, key))
-        if f["facet"] not in FACETS:
+        for key in required_finding_fields:
+            if key not in f or not _value_present(f.get(key)):
+                return fail("finding %d missing runtime-required finding field %s" % (i, key))
+        if f["facet"] not in facet_allowed:
             return fail("finding %d invalid facet: %r" % (i, f["facet"]))
-        if f["lens"] not in LENSES:
+        if f["lens"] not in lens_allowed:
             return fail("finding %d invalid lens: %r" % (i, f["lens"]))
-        if f["category"] not in CATEGORIES:
+        if f["category"] not in category_allowed:
             return fail("finding %d invalid category" % i)
-        if f["severity"] not in SEVERITIES:
+        if f["severity"] not in severity_allowed:
             return fail("finding %d invalid severity" % i)
-        severity_tally[f["severity"]] += 1
+        severity_tally[f["severity"]] = severity_tally.get(f["severity"], 0) + 1
         if f["category"] == "recommendation" and f["severity"] in {"critical", "major"}:
             warnings.append("finding %d is a recommendation but severity %s; recommendations are not demonstrated defects" % (i, f["severity"]))
         if f["category"] == "confirmed_ok" and f["severity"] in {"critical", "major"}:
@@ -484,9 +611,9 @@ def main(argv=None):
             return fail("summary missing %s" % count_key)
         if not isinstance(summary[count_key], int) or summary[count_key] < 0:
             return fail("summary.%s must be a non-negative integer" % count_key)
-        if summary[count_key] != severity_tally[severity]:
+        if summary[count_key] != severity_tally.get(severity, 0):
             return fail("summary.%s=%s does not match %d %s finding(s)"
-                        % (count_key, summary[count_key], severity_tally[severity], severity))
+                        % (count_key, summary[count_key], severity_tally.get(severity, 0), severity))
 
     for key, typ in (("evidence_index", list), ("not_checked", list),
                      ("change_log", list), ("limitations", list), ("self_check", dict)):
@@ -497,13 +624,14 @@ def main(argv=None):
         if key in sc and sc[key] is not True:
             warnings.append("self_check.%s is not true" % key)
 
+    if runtime.get("output_language") == "zh":
+        narrative = str(summary.get("overall_assessment", ""))
+        narrative += " ".join(str(f.get("judgment", "")) for f in findings if isinstance(f, dict))
+        if narrative.strip() and not re.search(r"[\u4e00-\u9fff]", narrative):
+            warnings.append("task instruction language is zh but narrative fields contain no Chinese text")
+
     if args.extraction or args.strict_grounding:
-        extraction = {}
-        if args.extraction:
-            try:
-                extraction = json.loads(Path(args.extraction).read_text(encoding="utf-8"))
-            except Exception as exc:
-                return fail("invalid extraction.json: %s" % exc)
+        extraction = extraction_data
         grounding_errors = check_grounding(data, extraction, args.strict_grounding, warnings)
         if grounding_errors:
             for msg in grounding_errors:

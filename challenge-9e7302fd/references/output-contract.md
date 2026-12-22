@@ -21,19 +21,35 @@ stable `runtime-case-<sha8>` identifier and record how in `change_log`.
 ## Runtime `output_contract` fields
 
 If `/input/case.json` or `/input/task.md` lists additional required output
-fields (for example `uncertainty`, `source_inventory`, `review`), include every
-such field name at the top level of `result.json` **in addition to** the schema
-fields above. If a required field is outside the schema, supply an honest value
-or empty structure plus a note in `limitations`; never drop it. The packaged
-`scripts/build_scaffold.py` parses both case.json and task.md and adds these
-field names automatically; `scripts/validate_result.py --case /input/case.json`
-reads task.md alongside it and rejects a result missing any of them.
+fields (for example `uncertainty`, `source_inventory`, `review`) or nested
+paths (for example `findings[].revision_action`, `findings[].evidence.excerpt`),
+include every such field at the top level or nested path of `result.json` **in
+addition to** the schema fields above. Populate them with honest, substantive
+review content from the runtime sources; empty structures are acceptable only
+when the review genuinely has no items and the reason is documented in
+`limitations`/`not_checked`. Never leave scaffold defaults or template text as
+the final answer.
+
+`scripts/contract_probe.py` (also invoked by `build_scaffold.py`) writes
+`/app/output/contract.json` describing required fields and nested paths, runtime
+`review_facets`/`lenses`, required finding fields, allowed value vocabularies,
+output language/path, task requirements, and input files. `build_scaffold.py`
+adds runtime fields and extraction-backed `source_inventory`/`extraction_assessment`;
+`validate_result.py --case /input/case.json` reads task.md alongside it and
+rejects missing top-level or nested fields, missing runtime facets/lenses or
+finding fields, illegal runtime enum values, empty known contract content, and
+remaining scaffold placeholder text. Runtime facet names are added to the five
+packaged facets (not substituted for them), and narrative fields must use the
+task's output language.
 
 ## Status and coverage
 
-- `status: complete` only when all five facets were actually inspected.
-- `status: partial` when some source file/facet is unavailable or extraction
-  warned of OCR/truncation/missing pages.
+- `status: complete` when all supplied files and required facets (the five
+  packaged facets plus any runtime facets) were actually inspected, even if
+  some findings are `insufficient_evidence` or `not_checkable`.
+- `status: partial` when a source file/facet is unavailable, unreadable,
+  truncated, or not inspected, or extraction warned of OCR/truncation/missing
+  pages.
 - `status: blocked` only when no meaningful review can be produced.
 - Use `coverage` entries `checked`, `partial`, or `not_checkable`; list
   uncheckable items and needed inputs in `not_checked`.

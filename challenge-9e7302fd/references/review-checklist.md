@@ -3,8 +3,12 @@
 Every review must cover the five facets (`research_design`, `variable_definitions`,
 `statistical_methods`, `sample_size_power`, `results_reporting`) and the six
 lenses (`fact_check`, `citation_support`, `method_design`,
-`statistical_reporting`, `argument_chain`, `academic_norms`). A facet or lens
-with no usable evidence is `not_checkable`, never silently `checked`.
+`statistical_reporting`, `argument_chain`, `academic_norms`), plus any runtime
+facets/lenses declared in `case.json`/`task.md`. A facet or lens with no usable
+evidence is `not_checkable`, never silently `checked`. Read `/app/output/contract.json`
+for required nested fields, finding fields, allowed vocabularies, output language
+and required review areas; map each runtime facet/area to a finding or a
+documented coverage/`not_checked` entry.
 
 ## Finding categories
 
@@ -51,9 +55,11 @@ Every finding must have a unique `finding_id` and include:
   truncation, missing pages, or unreadable parts.
 - `not_checkable`: the required input is absent or unreadable; list what is
   needed in `not_checked`.
-- `report.status` is `complete` only when all five facets were actually
-  inspected; use `partial` when a file/facet is unavailable, `blocked` only when
-  no meaningful review is possible.
+- `report.status` is `complete` when all supplied files and required facets
+  were actually inspected (even if some findings are `insufficient_evidence` or
+  `not_checkable`); use `partial` when a file/facet is unavailable, unreadable,
+  truncated, or not inspected, and `blocked` only when no meaningful review is
+  possible.
 - Summary counts must equal the findings by severity; do not count suggestions
   in `unassessable_count`.
 

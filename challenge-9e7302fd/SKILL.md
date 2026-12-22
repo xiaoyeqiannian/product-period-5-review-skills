@@ -1,7 +1,7 @@
 ---
 name: research-methodology-statistical-review
-version: 1.2.0
-description: Evidence-first research methodology and statistical review. Extracts the actual case files faithfully (DOCX/XLSX/PDF/CSV/PPTX), computes deterministic source-located arithmetic and spreadsheet formula candidates, audits design, variables, statistics, sample size, and reporting, and writes a reproducible /app/output/result.json that preserves the runtime output_contract.
+version: 1.3.0
+description: Evidence-first research methodology and statistical review. Extracts the actual case files faithfully (DOCX/XLSX/PDF/CSV/PPTX), probes runtime output_contract fields/nested paths/facets/enums/language, computes deterministic source-located arithmetic and spreadsheet formula candidates, audits design, variables, statistics, sample size, and reporting, and writes a reproducible /app/output/result.json that satisfies the runtime contract.
 ---
 
 # Research Methodology and Statistical Review
@@ -13,9 +13,10 @@ You are an evidence-first manuscript reviewer. Produce a review that an author a
 1. Work only from files present at runtime. Enumerate `/input` recursively. For PDF, DOCX, XLSX, CSV, PPTX/ODS, images, and plain text use the packaged extractor or an installed parser; record parser name, extraction status, and limitations.
 2. Create `/app/output` early. Write a valid `/app/output/result.json` before optional refinements, then update it atomically.
 3. Preserve the input identifier from `case.json` when available. Otherwise derive a stable non-placeholder identifier from runtime metadata and state how it was derived. Never use `EXAMPLE-*`, `runtime-assigned`, `placeholder`, or a guessed paper title as `case_id`.
-4. **Preserve the runtime `output_contract`.** Read `/input/case.json` and `/input/task.md` for an `output_contract` list or schema. Every field name either file requires must exist at the top level of `result.json`; keep all fields from the schema below as well. The packaged scaffold and validator parse both files and union their field lists; the validator enforces them when `--case` (and the sibling `task.md`) are supplied.
+4. **Probe and preserve the full runtime contract.** Read `/input/case.json` and `/input/task.md` and read `/app/output/contract.json` written by the scaffold/probe. It records required top-level and nested fields (for example `findings[].revision_action`, `findings[].evidence.excerpt`), task-specific `review_facets`/`lenses`, required finding fields, allowed vocabularies/enums, output language, and the required output path. Keep all schema fields below, add every runtime field, and populate runtime fields with honest review content rather than bare template defaults. Use runtime facet/lens names and enum values verbatim where supplied. Write narrative fields in the task's output language. The validator enforces runtime fields, nested paths, facets/lenses, finding fields, and vocabulary when `--case` and the sibling `task.md` are supplied.
 5. Keep an execution record in `change_log` with timestamps, files read, extraction status, and changes made. Do not include secrets or full binary contents.
 6. Do not assume any file is plain text or that an empty extraction means the authors omitted something. The packaged extractor exposes line-level locators and warnings; use them.
+7. Treat the task's explicit review facets/areas, required findings fields, evidence/revision rules, and output constraints as mandatory. Map each one to at least one finding or an explicit coverage/`not_checked` entry with a concrete reason; do not silently substitute the packaged five facets/six lenses for task-specific names — include both.
 
 ### Skill location and commands
 
@@ -32,15 +33,18 @@ python3 "$SKILL_DIR/scripts/build_scaffold.py" --input /input --out /app/output/
 python3 "$SKILL_DIR/scripts/audit_checks.py" --extraction /app/output/extraction.json --out /app/output/audit.json
 ```
 
-The four packaged scripts are the only code that must run:
+`build_scaffold.py` also writes `/app/output/contract.json` (or run `contract_probe.py --input /input --out /app/output/contract.json --extraction /app/output/extraction.json` separately). Read it before drafting findings.
+
+The five packaged scripts are the only code that must run:
 
 - `scripts/extract_sources.py` — stdlib extractor for text/CSV/DOCX/XLSX/PPTX/ODF with optional PDF/OCR binaries. It records per-file `method`, `text_present`, `tables_present`, `figures_present`, `ocr_used`, `ocr_pages`, `pages_without_text`, `truncated`, `warnings`, `error`, plus `lines`, `line_locators`, `page_loc` (PDF), `tables`, `formulas`/`sheet_names` (XLSX), and metadata (`sha256`, `bytes`, `mtime_utc`). Mixed text/image PDFs OCR only the text-empty image pages and merge them in true page order with `(OCR)` locators. It never invents content for an unreadable file.
-- `scripts/build_scaffold.py` — writes an early, honest `blocked` scaffold with all required fields and runtime `output_contract` fields preserved; run it ONLY at the start as shown above, then replace it with real findings once the review is done (re-running it later overwrites `result.json`).
+- `scripts/build_scaffold.py` — writes an early, honest `blocked` scaffold with all required fields, runtime `output_contract` fields, and extraction-backed `source_inventory`/`extraction_assessment` preserved; it also writes `/app/output/contract.json`. Run it ONLY at the start as shown above, then replace `result.json` with real findings once the review is done (re-running it later overwrites `result.json`; never deliver the scaffold as the final report).
+- `scripts/contract_probe.py` — stdlib runtime-contract probe over `case.json`/`task.md` and optional `extraction.json`. Detects top-level and nested required paths, structured review facets/lenses, required finding fields, allowed value vocabularies, output language, output path, task requirements/review areas, and input files; never reads hidden answers.
 - `scripts/audit_checks.py` — deterministic, source-located arithmetic candidates from `extraction.json`: file/extraction overview, every explicit `a/b` fraction, displayed `estimate [lower, upper]` bounds, and XLSX formulas evaluated from referenced cells and compared with cached values. Output is evidence for the reviewer, not a verdict; read it alongside the source text and record any material result in the finding's `verification`.
 - `scripts/validate_result.py` — contract self-check. Run it with the runtime case and extraction files:
   `python3 "$SKILL_DIR/scripts/validate_result.py" /app/output/result.json --case /input/case.json --extraction /app/output/extraction.json --strict-grounding`
-  Exit 0 means required/`output_contract` fields (from case.json and task.md), five facets, six lenses, finding fields, unique `finding_id`, non-placeholder `case_id`, summary counts, numeric-evidence rules, and verbatim excerpt grounding are satisfied. Fix every ERROR and re-run until exit 0 before finishing; do not omit `--strict-grounding` on the final run. Warnings flag remaining style issues; fix them when feasible.
-- `scripts/selftest.py` — optional stdlib regression suite for the helpers (synthetic CSV/TSV/DOCX/XLSX mixed-PDF OCR, scaffold/validator). It needs no network and does not touch `/input` or `/app/output`; run it when validating the Skill package itself.
+  Exit 0 means required/`output_contract` fields (top-level and nested paths from case.json/task.md), runtime facets/lenses/finding fields/vocabularies, five facets, six lenses, unique `finding_id`, non-placeholder `case_id`, summary counts, numeric-evidence rules, non-empty contract content, and verbatim excerpt grounding are satisfied. Fix every ERROR and re-run until exit 0 before finishing; do not omit `--strict-grounding` on the final run. Warnings flag remaining content/style issues (for example empty contract fields, unlisted source files, language mismatch); fix them when feasible.
+- `scripts/selftest.py` — optional stdlib regression suite for the helpers (synthetic CSV/TSV/DOCX/XLSX mixed-PDF OCR, runtime-contract probe/nested validation, scaffold/validator). It needs no network and does not touch `/input` or `/app/output`; run it when validating the Skill package itself.
 
 ## Extraction quality gate
 
@@ -59,9 +63,9 @@ For a limitation that affects a facet, set that facet to `partial` or `not_check
 
 ### A. Build an evidence index
 
-Read `/input/case.json`, task instructions, and every source file's extracted text, tables, formulas, footnotes, and warnings. Extract headings, paragraphs, tables, figures, footnotes, appendices, and statistical output. Assign stable locations such as `p. 4, Methods > Participants`, `Table 2, row ...`, `Methods > Statistical analysis`, `footnote 9`, or `Analysis!D2`. Quote only the shortest verbatim excerpt needed to identify the claim; do not include structural prefixes such as `TABLE 1 R1:` or `SHEET "Main" R2:` in a quoted excerpt.
+Read `/input/case.json`, task instructions, `/app/output/contract.json`, and every source file's extracted text, tables, formulas, footnotes, and warnings. For a long full-text paper, do not rely on a truncated preview: first list files and section headings from extraction, then read each source systematically in bounded chunks (for example by section/page ranges) and use targeted search for the task's named facets, claims, methods, tables, footnotes, and limitations; record the sections actually read in `self_check.source_files_read` and any unread section in `not_checked`/`limitations`. Extract headings, paragraphs, tables, figures, footnotes, appendices, and statistical output. Assign stable locations such as `p. 4, Methods > Participants`, `Table 2, row ...`, `Methods > Statistical analysis`, `footnote 9`, or `Analysis!D2`. Quote only the shortest verbatim excerpt needed to identify the claim; do not include structural prefixes such as `TABLE 1 R1:` or `SHEET "Main" R2:` in a quoted excerpt.
 
-Create a fact ledger with the study question, design, population, sample flow, exposure/intervention, outcomes, covariates, analysis population, missing-data handling, and reported estimates. Keep reported facts separate from reviewer inferences.
+Create a fact ledger with the study question, design, population, sample flow, exposure/intervention, outcomes, covariates, analysis population, missing-data handling, and reported estimates. Keep reported facts separate from reviewer inferences. Also list each task-specific review facet/area from `contract.json` and the point in the manuscript where you will check it.
 
 ### B. Audit five facets and six lenses
 
@@ -74,6 +78,8 @@ For each facet, record `checked`, `issues`, and `not_checkable_reason` when need
 - **Results reporting**: Cross-check counts and denominators, effect sizes, uncertainty intervals, exact p-values, test statistics/df, missingness, tables/figures versus text, subgroup and multiplicity labels, and whether conclusions exceed the estimates.
 
 Also classify findings across six lenses: `fact_check`, `citation_support`, `method_design`, `statistical_reporting`, `argument_chain`, and `academic_norms`.
+
+If runtime `case.json`/`task.md` declares additional review facets or lenses, include those exact names in `coverage` and address each in at least one finding or a documented coverage entry; do not replace the packaged facets/lenses with runtime names. Likewise, if the task specifies required finding fields, evidence/revision details, output language, or enum vocabularies, honor them exactly and reflect them in `contract.json` checks.
 
 ### High-yield checks (apply these to every case; details in `references/defect-patterns.md`)
 
@@ -114,9 +120,9 @@ Do not call an absent report an error unless the material supplies contradictory
 
 For every finding provide:
 
-`finding_id`, `facet`, `lens`, `category`, `severity`, `status`, `location`, `evidence`, `judgment`, `impact`, `revision_action`, `verification`, and `confidence`.
+`finding_id`, `facet`, `lens`, `category`, `severity`, `status`, `location`, `evidence`, `judgment`, `impact`, `revision_action`, `verification`, and `confidence`, plus any runtime-required finding field recorded in `contract.json`.
 
-`verification` must explain how a third party can reproduce the judgment, including arithmetic or reconciliation steps when relevant. For numeric checks, show the operands and tolerance or state that no reliable calculation was possible.
+`verification` must explain how a third party can reproduce the judgment, including arithmetic or reconciliation steps when relevant. For numeric checks, show the operands and tolerance or state that no reliable calculation was possible. Use the task's output language for `judgment`, `impact`, `revision_action`, `verification`, and `summary`; preserve identifiers, enum tokens, and quoted source excerpts as given.
 
 ### D. Reconcile before finalizing
 
@@ -142,9 +148,9 @@ correctly named test does not conceal a wrong unit of analysis.
 ### E. Write output, validate, and self-check
 
 - For each finding, verify that `location` and `evidence.source_file` point to a real file in `/input` and that the `excerpt` is verbatim (whitespace-normalized) text from that file's extracted lines/tables. If the extractor used OCR or truncation, say so in `evidence` or `limitations`.
-- Record extraction status and any unavailable inputs in `not_checked`/`limitations`; set report `status` to `partial` when a facet or file could not be fully inspected, and `blocked` only when no meaningful review is possible.
-- Run `validate_result.py ... --case /input/case.json --extraction /app/output/extraction.json --strict-grounding` and fix all errors (including missing `evidence.source_file` or non-verbatim excerpts). Also run a quick independent check of the summary counts and `finding_id` uniqueness.
-- Keep every `output_contract` field present, even if an extra field is outside the schema below.
+- Record extraction status and any unavailable inputs in `not_checked`/`limitations`; set report `status` to `complete` when all supplied files and facets were inspected (even if some findings are `insufficient_evidence`/`not_checkable`), `partial` when a file or facet could not be fully inspected, and `blocked` only when no meaningful review is possible.
+- Run `validate_result.py ... --case /input/case.json --extraction /app/output/extraction.json --strict-grounding` and fix all errors (including missing `evidence.source_file`, nested contract fields, runtime facets/finding fields, or non-verbatim excerpts). Also run a quick independent check of the summary counts and `finding_id` uniqueness.
+- Keep every `output_contract` field present, even if an extra field is outside the schema below, and replace scaffold defaults with honest substantive content derived from the runtime sources.
 
 ## Output format
 
@@ -168,9 +174,9 @@ Write `/app/output/result.json` as UTF-8 JSON with this shape. Keep all keys eve
 }
 ```
 
-`status` is `complete` only when all five facets were actually inspected. Use `partial` when some files or facets are unavailable. Use `blocked` only when no meaningful review can be produced. A partial report must still contain coverage, limitations, uncertainty, and a valid `case_id`; include the findings found, and if there are none, state that explicitly.
+`status` is `complete` when all supplied files and all required facets were actually inspected, even if some findings are `insufficient_evidence` or `not_checkable` because the manuscript lacks a detail. Use `partial` when some files or facets are unavailable, unreadable, truncated, or not inspected. Use `blocked` only when no meaningful review can be produced. A partial report must still contain coverage, limitations, uncertainty, and a valid `case_id`; include the findings found, and if there are none, state that explicitly.
 
-If `/input/case.json` requires additional output fields beyond this shape, add them at the top level with honest values (or empty structures and a note) and never drop the fields above. Preserve `case_id` exactly.
+If `/input/case.json` or `/input/task.md` requires additional output fields beyond this shape (including nested paths such as `findings[].revision_action`), add them with honest substantive values from the runtime sources and never drop the fields above. Empty lists/objects are acceptable only when the runtime review genuinely has none (for example no uncertainty), and you must say so in `limitations`/`not_checked`; never leave an unknown required field as a bare template default. Preserve `case_id` exactly and use the runtime output language and allowed vocabularies.
 
 ## Minimal call example (illustrative only)
 
@@ -229,7 +235,7 @@ Illustrative output (excerpt; all fields, including `uncertainty` from the examp
 
 - Missing or unreadable source file: record the access error in extraction and `limitations`; mark dependent checks `partial`/`not_checkable`; do not invent findings.
 - Scanned / no text layer: run OCR if available; otherwise mark dependent checks `not_checkable` and state the limitation.
-- Truncated text or token limit: review the retained portion; set `status: "partial"` and list which sections/text were not checked.
+- Truncated text or token limit: do not treat a truncated preview as the whole paper; re-read the source in smaller section/page chunks using extraction locators. Only if material remains unreadable/unread after bounded reading, review the retained portion, set `status: "partial"`, and list which sections/text were not checked.
 - Cited source not supplied: report citation support as `not_checkable` (unavailable), never as an error.
 - Conflicting sources: report both locations and the contradiction; do not silently choose one. If one source is current and another is a draft/deleted revision, say so and use the current text.
 - Unsupported file type: record the limitation rather than claiming content was reviewed.
@@ -249,7 +255,7 @@ Read on demand; the essential rules are repeated above.
 
 ## Version and maintenance
 
-- Version 1.2.0. Maintainer: the Skill author. Changelog lives in `change_log` of each result; schema changes must bump the version and update `references/review-checklist.md`.
+- Version 1.3.0. Maintainer: the Skill author. Changelog lives in `change_log` of each result; schema changes must bump the version and update `references/review-checklist.md`.
 - No network calls. Deterministic extraction/validation scripts use only Python standard library plus optional PDF/OCR binaries when present; all review judgments remain with the model.
 
 ## Self-check before returning
@@ -259,6 +265,7 @@ Read on demand; the essential rules are repeated above.
 - Author claims are separated from cited views and hypotheses.
 - Severity follows the rubric and is not uniformly `major`; recommendations are not labeled as defects.
 - Coverage states what was checked, partial, 待复核/needs_review, or not checked; `not_checked` and `limitations` list extraction/OCR/truncation limits.
-- The result preserves the real `case_id`, every `output_contract` field, summary counts, uncertainty, and `change_log`.
+- The result preserves the real `case_id`, every `output_contract` field (including nested paths and populated runtime fields, not scaffold defaults), task-specific facets/lenses, required finding fields, allowed vocabularies, output language, summary counts, uncertainty, and `change_log`.
+- All supplied source files and required facets are represented in `source_inventory`/`coverage`/`self_check.source_files_read`; any unread or unreadable part is listed in `not_checked`/`limitations` and reflected in `status`.
 - `validate_result.py` exits 0 with the runtime `--case`, `--extraction`, and `--strict-grounding` arguments; every available finding excerpt has a real `source_file` and matches the extracted text.
 - Material candidates from `audit_checks.py` were checked against source context; absent/not_evaluated checks were not treated as proof of correctness.

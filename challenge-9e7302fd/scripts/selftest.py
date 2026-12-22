@@ -191,6 +191,103 @@ def test_scaffold_contract_and_validator(tmp):
     assert proc.returncode != 0, "validator accepted mismatched summary counts"
 
 
+def test_runtime_contract_probe_and_nested_validation(tmp):
+    inp = tmp / "contract-input"
+    inp.mkdir()
+    contract_fields = [
+        "case_id", "status", "summary", "coverage", "findings", "evidence_index",
+        "not_checked", "change_log", "limitations", "self_check", "uncertainty",
+        "source_inventory", "findings[].revision_action", "findings[].evidence.excerpt",
+    ]
+    case = {
+        "case_id": "SELFTEST-CONTRACT",
+        "output_contract": contract_fields,
+        "review_facets": ["research_design", "claim_alignment"],
+        "required_finding_fields": ["evidence_quote"],
+        "severity_values": ["critical", "major", "minor", "unassessable"],
+        "output_language": "zh",
+    }
+    (inp / "case.json").write_text(json.dumps(case, ensure_ascii=False), encoding="utf-8")
+    (inp / "task.md").write_text(
+        "请用中文完成审查，覆盖研究设计、变量定义、统计方法、样本量、结果报告。"
+        "Findings must include `evidence_quote`.\n", encoding="utf-8")
+    (inp / "note.txt").write_text("No inferential claims.\n", encoding="utf-8")
+    ex_path = tmp / "contract-extraction.json"
+    _extract_dir(inp, ex_path)
+    scaffold_path = tmp / "scaffold.json"
+    proc = _run_script("build_scaffold.py", [
+        "--input", inp, "--out", scaffold_path, "--extraction", ex_path])
+    assert proc.returncode == 0, "build_scaffold failed: %s\n%s" % (proc.stdout, proc.stderr)
+    contract_path = tmp / "contract.json"
+    assert contract_path.is_file(), "build_scaffold did not write contract.json"
+    plan = json.loads(contract_path.read_text(encoding="utf-8"))
+    assert plan["case_id"] == "SELFTEST-CONTRACT", plan
+    assert plan["output_language"] == "zh", plan
+    assert "claim_alignment" in plan["structured_facets"], plan
+    assert "evidence_quote" in plan["required_finding_fields"], plan
+    nested_paths = [e["path"] for e in plan["required_nested_fields"]]
+    assert "findings[].revision_action" in nested_paths, nested_paths
+    assert "findings[].evidence.excerpt" in nested_paths, nested_paths
+    assert "uncertainty" in plan["required_fields"], plan
+    scaffold = json.loads(scaffold_path.read_text(encoding="utf-8"))
+    assert scaffold["status"] == "blocked"
+    assert any(x.get("file") == "note.txt" and x.get("status") == "extracted"
+               for x in scaffold.get("source_inventory", [])), scaffold.get("source_inventory")
+    probe_path = tmp / "probe-contract.json"
+    proc = _run_script("contract_probe.py", [
+        "--input", inp, "--out", probe_path, "--extraction", ex_path])
+    assert proc.returncode == 0, "contract_probe failed: %s\n%s" % (proc.stdout, proc.stderr)
+    assert json.loads(probe_path.read_text(encoding="utf-8"))["structured_facets"] == plan["structured_facets"]
+
+    facets = {name: "checked" for name in (
+        "research_design", "variable_definitions", "statistical_methods",
+        "sample_size_power", "results_reporting", "claim_alignment")}
+    lenses = {name: "checked" for name in (
+        "fact_check", "citation_support", "method_design",
+        "statistical_reporting", "argument_chain", "academic_norms")}
+    finding = {
+        "finding_id": "F1", "facet": "claim_alignment", "lens": "argument_chain",
+        "category": "error", "severity": "major", "status": "confirmed",
+        "location": "note.txt line 1",
+        "evidence": {"source_file": "note.txt", "excerpt": "No inferential claims.",
+                     "evidence_status": "available"},
+        "judgment": "结论缺少支持。", "impact": "影响解读。",
+        "revision_action": "补充依据或限定结论。", "verification": "not_checkable",
+        "confidence": "medium", "evidence_quote": "No inferential claims.",
+    }
+    result = {
+        "case_id": "SELFTEST-CONTRACT", "status": "complete",
+        "summary": {"overall_assessment": "发现一处问题。", "critical_count": 0,
+                    "major_count": 1, "minor_count": 0, "unassessable_count": 0},
+        "coverage": {"facets": facets, "lenses": lenses},
+        "findings": [finding], "evidence_index": [], "not_checked": [],
+        "change_log": [], "limitations": [], "self_check": {
+            "all_findings_have_location": True,
+            "all_findings_have_category_and_severity": True,
+            "uncertainty_marked": True},
+        "uncertainty": [], "source_inventory": [{"file": "note.txt", "status": "extracted"}],
+    }
+    good = tmp / "good-result.json"
+    good.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    proc = _run_script("validate_result.py", [
+        good, "--case", inp / "case.json", "--extraction", ex_path, "--strict-grounding"])
+    assert proc.returncode == 0, "validator rejected runtime-contract result: %s\n%s" % (proc.stdout, proc.stderr)
+
+    def rejected(mutator, label):
+        bad = json.loads(json.dumps(result))
+        mutator(bad)
+        bad_path = tmp / ("bad-%s.json" % label)
+        bad_path.write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+        proc = _run_script("validate_result.py", [
+            bad_path, "--case", inp / "case.json", "--extraction", ex_path])
+        assert proc.returncode != 0, "validator accepted %s" % label
+
+    rejected(lambda r: r["findings"][0].pop("revision_action"), "missing-nested")
+    rejected(lambda r: r["findings"][0]["evidence"].pop("excerpt"), "missing-deep-nested")
+    rejected(lambda r: r["findings"][0].pop("evidence_quote"), "missing-finding-field")
+    rejected(lambda r: r["coverage"]["facets"].pop("claim_alignment"), "missing-runtime-facet")
+
+
 def test_mixed_pdf_per_page_ocr(tmp):
     extractor = _load_extractor()
     pdf_path = tmp / "mixed.pdf"
@@ -274,6 +371,7 @@ def main():
         test_docx_revisions_and_footnotes,
         test_xlsx_order_and_formula_audit,
         test_scaffold_contract_and_validator,
+        test_runtime_contract_probe_and_nested_validation,
         test_mixed_pdf_per_page_ocr,
         test_audit_ratio_and_interval,
     ]
