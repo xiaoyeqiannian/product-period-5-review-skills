@@ -34,7 +34,7 @@ SKILL_DIR="${SKILL_DIR:-/skills/weekly-skill}"
 mkdir -p /app/output
 python3 "$SKILL_DIR/scripts/extract_sources.py" --input /input --out /app/output/extraction.json
 python3 "$SKILL_DIR/scripts/build_scaffold.py" --input /input --out /app/output/result.json --extraction /app/output/extraction.json
-# Read /app/output/extraction.json, /app/output/contract.json and the source files; apply passes A-F in SKILL.md.
+# Read /app/output/extraction.json and the source files; apply passes A-E in SKILL.md.
 python3 "$SKILL_DIR/scripts/validate_result.py" /app/output/result.json --case /input/case.json --extraction /app/output/extraction.json --strict-grounding
 ```
 
@@ -113,7 +113,3 @@ Note that the example `output_contract` asks for `uncertainty`: the run keeps
 that top-level field (`[]`) AND the full schema. In a real case, populate any
 extra contract field honestly; the scaffold and validator handle field
 presence, but the review content is your responsibility.
-
-For a fuller synthetic case (diagnostic accuracy with partial verification,
-wrong denominators, bounds, mixed categories, `confirmed_ok`, and requirement
-traceability), see `examples/worked-example.md`.
